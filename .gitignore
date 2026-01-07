@@ -1,0 +1,15 @@
+# ignore datasets
+datasets/
+
+shot_detection_cache/
+shot_detection_models/
+
+basketball_tracking_linux/
+
+basketball_detector/
+
+videos/
+
+basketball_detector/
+
+output/
