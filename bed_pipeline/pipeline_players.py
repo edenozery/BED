@@ -115,6 +115,12 @@ def parse_args() -> argparse.Namespace:
         default="botsort.yaml",
         help="Tracker config for YOLO.track (e.g., botsort.yaml or bytetrack.yaml).",
     )
+    parser.add_argument(
+        "--yolo-model",
+        type=Path,
+        default=None,
+        help="Optional YOLO detector to use for players (expects 'person' class). If set, this overrides player detection from the main model.",
+    )
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return parser.parse_args()
 
@@ -138,8 +144,6 @@ def get_player_class_ids(names: Dict[int, str]) -> List[int]:
 
 def get_ball_class_ids(names: Dict[int, str]) -> List[int]:
     ball_ids = [idx for idx, name in names.items() if "ball" in name.lower()]
-    if not ball_ids:
-        raise RuntimeError("No class containing 'ball' found in model.names")
     return ball_ids
 
 
@@ -394,13 +398,30 @@ def main():
             raise ValueError("--sam-checkpoint is required when --segment-players is set.")
         sam_predictor = load_sam_predictor(args.sam_checkpoint, args.device, args.sam_model)
 
-    # Always load once to get class names; used for label lookup
+    # Load main model (used for ball detection and optionally players)
     model = YOLO(str(args.model))
     names = model.names
     player_ids = get_player_class_ids(names)
     ball_ids = get_ball_class_ids(names)
     logging.info("Loaded model with classes: %s", names)
-    logging.info("Using player class ids: %s", player_ids)
+    logging.info("Using player class ids from main model: %s", player_ids)
+    if not ball_ids:
+        if args.input_ball_detections is None:
+            raise RuntimeError("Model has no 'ball' class and no --input-ball-detections was provided.")
+        logging.info("No 'ball' class in main model; will rely solely on --input-ball-detections.")
+    else:
+        logging.info("Using ball class ids: %s", ball_ids)
+
+    # Optional external YOLO detector for players (person class)
+    player_detector_model: Optional[YOLO] = None
+    person_ids: List[int] = []
+    if args.yolo_model is not None:
+        player_detector_model = YOLO(str(args.yolo_model))
+        pd_names = player_detector_model.names
+        person_ids = [idx for idx, name in pd_names.items() if name.lower() == "person"]
+        if not person_ids:
+            raise RuntimeError("Provided --yolo-model has no 'person' class.")
+        logging.info("Loaded player detector model with classes: %s; using person ids: %s", pd_names, person_ids)
 
     out_video_path, out_txt_path = ensure_output_paths(args.video, args.output_video, args.output_txt)
 
@@ -458,17 +479,21 @@ def main():
 
             # 2) detect players
             player_boxes: List[Tuple[str, int, int, int, int, float]] = []
+            detector_to_use = player_detector_model if player_detector_model is not None else model
+            detector_classes = person_ids if player_detector_model is not None else player_ids
+            detector_names = detector_to_use.names
+
             if state == "POSSESSOR" and pos_bbox is not None and args.ball_conditioned_players:
                 # track possessor with player-centered crop
-                crop, off_x, off_y = crop_around_box(frame, pos_bbox, scale=1.5)
+                crop, off_x, off_y = crop_around_box(frame, pos_bbox, scale=2.0)
                 imgsz_player = rounded_imgsz_for_crop(crop, fallback=args.ball_crop_size)
-                yolo_res = model.predict(
+                yolo_res = detector_to_use.predict(
                     source=crop,
                     imgsz=imgsz_player,
                     conf=args.conf,
                     iou=args.iou,
                     device=args.device,
-                    classes=player_ids,
+                    classes=detector_classes,
                     verbose=False,
                 )
                 for r in yolo_res:
@@ -478,19 +503,19 @@ def main():
                         x1, y1, x2, y2 = b.xyxy[0].tolist()
                         conf = float(b.conf[0])
                         cls_id = int(b.cls[0])
-                        name = names[cls_id]
+                        name = detector_names[cls_id]
                         player_boxes.append((name, int(x1) + off_x, int(y1) + off_y, int(x2) + off_x, int(y2) + off_y, conf))
             else:
                 if args.ball_conditioned_players and ball_bbox is not None:
                     crop, off_x, off_y = crop_around_ball(frame, ball_bbox, args.ball_crop_size)
                     imgsz_ball = rounded_imgsz_for_crop(crop, fallback=args.ball_crop_size)
-                    yolo_res = model.predict(
+                    yolo_res = detector_to_use.predict(
                         source=crop,
                         imgsz=imgsz_ball,
                         conf=args.conf,
                         iou=args.iou,
                         device=args.device,
-                        classes=player_ids,
+                        classes=detector_classes,
                         verbose=False,
                     )
                     for r in yolo_res:
@@ -500,7 +525,7 @@ def main():
                             x1, y1, x2, y2 = b.xyxy[0].tolist()
                             conf = float(b.conf[0])
                             cls_id = int(b.cls[0])
-                            name = names[cls_id]
+                            name = detector_names[cls_id]
                             player_boxes.append((name, int(x1) + off_x, int(y1) + off_y, int(x2) + off_x, int(y2) + off_y, conf))
                 else:
                     player_boxes = player_map.get(frame_idx, [])
@@ -580,6 +605,7 @@ def main():
             cand_inside_y = 0
             pos_y: Optional[Tuple[str, int, int, int, int, float]] = None
             pos_out_y = 0
+            last_ball_y: Optional[Tuple[str, int, int, int, int, float]] = None
             for result in model.track(
                 source=str(args.video),
                 stream=True,
@@ -611,16 +637,23 @@ def main():
 
                 write_detection_line(fh, frame_idx, det_strings)
 
-                # YOLO path state machine (similar to input path but full-frame detections)
+                # YOLO path state machine (full-frame detections)
                 possession_box = None
+                ball_bbox_y = None
+                if ball_boxes:
+                    ball_sel = sorted(ball_boxes, key=lambda b: b[5], reverse=True)[0]
+                    ball_bbox_y = ball_sel
+                    last_ball_y = ball_sel
+                else:
+                    ball_bbox_y = last_ball_y
+
                 if state_y == "POSSESSOR":
                     if player_boxes:
                         matched = match_by_iou(pos_y, player_boxes, args.track_iou_threshold)
                         if matched is not None:
                             pos_y = matched
-                    if ball_boxes and pos_y is not None:
-                        ball_sel = sorted(ball_boxes, key=lambda b: b[5], reverse=True)[0]
-                        if ball_is_inside_player(ball_sel, pos_y):
+                    if ball_bbox_y is not None and pos_y is not None:
+                        if ball_is_inside_player(ball_bbox_y, pos_y):
                             pos_out_y = 0
                         else:
                             pos_out_y += 1
@@ -630,8 +663,7 @@ def main():
                                 pos_out_y = 0
                     possession_box = pos_y
                 else:
-                    if ball_boxes:
-                        ball_sel = sorted(ball_boxes, key=lambda b: b[5], reverse=True)[0]
+                    if ball_bbox_y is not None:
                         if state_y == "CANDIDATE" and player_boxes:
                             matched = match_by_iou(cand_y, player_boxes, args.track_iou_threshold)
                             if matched is not None:
@@ -641,13 +673,13 @@ def main():
                                 cand_y = None
                                 cand_inside_y = 0
                         if state_y == "NONE":
-                            chosen = choose_best_containing_player(ball_sel, player_boxes)
+                            chosen = choose_best_containing_player(ball_bbox_y, player_boxes)
                             if chosen is not None:
                                 state_y = "CANDIDATE"
                                 cand_y = chosen
                                 cand_inside_y = 0
                         if state_y == "CANDIDATE" and cand_y is not None:
-                            if ball_is_inside_player(ball_sel, cand_y):
+                            if ball_is_inside_player(ball_bbox_y, cand_y):
                                 cand_inside_y += 1
                                 if cand_inside_y >= possession_frames_needed:
                                     state_y = "POSSESSOR"
