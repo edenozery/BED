@@ -33,8 +33,10 @@ shot_classification:
     latest: v1
     v1:
       path: shot_detection_models/resnet_lstm_shot_new.pt
+      arch: resnet18_bilstm
+      metrics: {val_acc: 0.8537}
       status: production
-      notes: "Currently wired into bed_pipeline/pipeline.py. Phase 2 target."
+      notes: "Ported to bed.shot_classification.resnet_lstm in Phase 2. Config: hidden_dim=128, num_layers=4, pooling=last."
   trajectory_lstm:
     latest: v1
     v1:
