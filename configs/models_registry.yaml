@@ -1,0 +1,87 @@
+# Single source of truth mapping logical model names -> weight paths + metrics/status.
+# Replaces tribal knowledge scattered across dozens of args.yaml/results.csv files in
+# the original prototype. Loaded via bed.common.registry.ModelRegistry.
+#
+# status values: production | candidate | overfit_flagged | experimental |
+#                fallback_for_mps | not_yet_migrated
+
+detection:
+  ball_detector:
+    latest: v1
+    v1:
+      path: models/detection/ball/v1/best.pt
+      arch: yolov8n
+      classes: [ball]
+      metrics: {map50: 0.943, map50_95: 0.637, precision: 0.924, recall: 0.915}
+      source_run: basketball_detector/train_big_nba_ball_fast_medium_model3
+      status: production
+  player_detector:
+    latest: v1
+    v1:
+      path: models/detection/player/v1/best.pt
+      arch: yolov8n
+      classes: [player, referee]
+      metrics: {map50: 0.987, map50_95: 0.739, precision: 0.967, recall: 0.959}
+      source_run: basketball_detector/train_players_refs_nano
+      status: production
+
+# The categories below are not yet ported into src/bed/ (Phase 2-3). Paths still
+# point at the original prototype locations so the tribal knowledge captured during
+# the reorg audit isn't lost before those phases land.
+shot_classification:
+  resnet_lstm:
+    latest: v1
+    v1:
+      path: shot_detection_models/resnet_lstm_shot_new.pt
+      status: production
+      notes: "Currently wired into bed_pipeline/pipeline.py. Phase 2 target."
+  trajectory_lstm:
+    latest: v1
+    v1:
+      path: null
+      metrics: {val_acc: 0.928, f1: 0.938}
+      status: candidate
+      notes: >
+        Best documented val metric in the repo, and the cheapest model (no CNN).
+        Requires regenerating datasets/shot_vs_noshot_clips/hoop_centric_features/
+        via create_hoop_centric_features.py before it can be retrained/reproduced.
+        Phase 4 target.
+  vit_temporal:
+    latest: v1
+    v1:
+      path: null
+      metrics: {val_acc: 0.84, f1: 0.87}
+      status: candidate
+      notes: "Phase 4 target."
+  slowfast:
+    latest: v1_64f
+    v1_32f:
+      path: slowfast_models_32/best.pth
+      metrics: {val_acc: 0.831}
+      status: candidate
+    v1_64f:
+      path: slowfast_models_64/best.pth
+      metrics: {val_acc: 0.923}
+      status: candidate
+      notes: "Only 7 epochs completed -- possibly noisy/lucky result, needs confirming with a full run before trusting over the stable 32f/default results."
+  timesformer:
+    latest: v1
+    v1:
+      path: null
+      metrics: {val_acc: 0.80}
+      status: overfit_flagged
+      notes: "train_acc reached 1.0 on a 300-clip dataset -- clear overfitting signature, not a reliable comparison point yet."
+
+possession:
+  sam1_single_frame:
+    latest: v1
+    v1:
+      path: bed_pipeline/sam_vit_h_4b8939.pth
+      status: fallback_for_mps
+      notes: "Vanilla SAM (not SAM2/SAMURAI) -- better historical Apple Silicon/MPS support. Phase 3b target."
+  samurai_sam2:
+    latest: v1
+    v1:
+      path: null
+      status: experimental
+      notes: "MPS support unverified -- see bed_pipeline/INSTALL_SAMURAI.md. Phase 3b target."

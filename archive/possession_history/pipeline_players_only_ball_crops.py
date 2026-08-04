@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+"""
+Simple YOLO-based player/ball pipeline with optional precomputed detections.
+
+Inputs:
+- model path + video path (default: run YOLO + tracker for players/balls)
+- OR optional txt logs: --input-player-detections and/or --input-ball-detections
+  (format matches this script’s output: frame:class,x1,y1,x2,y2,conf;...)
+
+Outputs:
+- Annotated video with player (green) and ball (red) boxes (MP4)
+- TXT file with per-frame PLAYER detections in the same format
+"""
+
+import argparse
+import logging
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+from tqdm import tqdm
+
+try:
+    from segment_anything import sam_model_registry, SamPredictor  # type: ignore
+except Exception:
+    sam_model_registry = None
+    SamPredictor = None
+
+import cv2
+from ultralytics import YOLO
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Detect and track players with YOLO.")
+    parser.add_argument("--model", required=True, type=Path, help="Path to YOLO weights (.pt).")
+    parser.add_argument("--video", required=True, type=Path, help="Path to input video.")
+    parser.add_argument(
+        "--output-video",
+        type=Path,
+        default=None,
+        help="Path to save annotated video (default: alongside video with _players.mp4 suffix).",
+    )
+    parser.add_argument(
+        "--output-txt",
+        type=Path,
+        default=None,
+        help="Path to save detections txt (default: alongside video with _players.txt suffix).",
+    )
+    parser.add_argument(
+        "--input-player-detections",
+        type=Path,
+        default=None,
+        help="Optional player detections txt to skip running the model.",
+    )
+    parser.add_argument(
+        "--input-ball-detections",
+        type=Path,
+        default=None,
+        help="Optional ball detections txt to render balls in the output video.",
+    )
+    parser.add_argument(
+        "--ball-conditioned-players",
+        action="store_true",
+        help="Detect players only inside a crop around the ball (uses ball detections per frame).",
+    )
+    parser.add_argument(
+        "--ball-crop-size",
+        type=int,
+        default=400,
+        help="Square crop size (pixels) around ball center when ball-conditioned player detection is enabled.",
+    )
+    parser.add_argument(
+        "--possession-window",
+        type=float,
+        default=0.2,
+        help="Seconds ball center must stay inside a player bbox to mark possession.",
+    )
+    parser.add_argument(
+        "--possession-lost-window",
+        type=float,
+        default=0.5,
+        help="Seconds with ball outside to clear possession.",
+    )
+    parser.add_argument(
+        "--track-iou-threshold",
+        type=float,
+        default=0.1,
+        help="IoU threshold for linking ball-containing player boxes across frames.",
+    )
+    parser.add_argument(
+        "--segment-players",
+        action="store_true",
+        help="Enable SAM-based segmentation for player boxes (paints player pixels blue).",
+    )
+    parser.add_argument(
+        "--sam-model",
+        type=str,
+        default="vit_h",
+        choices=["vit_h", "vit_l", "vit_b"],
+        help="SAM backbone to use when segmenting players (default: vit_h).",
+    )
+    parser.add_argument(
+        "--sam-checkpoint",
+        type=Path,
+        default=None,
+        help="Path to SAM checkpoint (e.g., sam_vit_h_4b8939.pth). Required when --segment-players is set.",
+    )
+    parser.add_argument("--device", default="auto", help='Device string for Ultralytics (e.g., "cpu", "cuda:0", "mps").')
+    parser.add_argument("--conf", type=float, default=0.25, help="Confidence threshold.")
+    parser.add_argument("--iou", type=float, default=0.5, help="IOU threshold for NMS.")
+    parser.add_argument(
+        "--tracker",
+        type=str,
+        default="botsort.yaml",
+        help="Tracker config for YOLO.track (e.g., botsort.yaml or bytetrack.yaml).",
+    )
+    parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+    return parser.parse_args()
+
+
+def ensure_output_paths(video_path: Path, output_video: Optional[Path], output_txt: Optional[Path]) -> tuple[Path, Path]:
+    stem = video_path.stem
+    base_dir = video_path.parent
+    out_video = output_video or base_dir / f"{stem}_players.mp4"
+    out_txt = output_txt or base_dir / f"{stem}_players.txt"
+    out_video.parent.mkdir(parents=True, exist_ok=True)
+    out_txt.parent.mkdir(parents=True, exist_ok=True)
+    return out_video, out_txt
+
+
+def get_player_class_ids(names: Dict[int, str]) -> List[int]:
+    player_ids = [idx for idx, name in names.items() if "player" in name.lower()]
+    if not player_ids:
+        raise RuntimeError("No class containing 'player' found in model.names")
+    return player_ids
+
+
+def get_ball_class_ids(names: Dict[int, str]) -> List[int]:
+    ball_ids = [idx for idx, name in names.items() if "ball" in name.lower()]
+    if not ball_ids:
+        raise RuntimeError("No class containing 'ball' found in model.names")
+    return ball_ids
+
+
+def write_detection_line(fh, frame_idx: int, dets: List[str]) -> None:
+    if dets:
+        fh.write(f"{frame_idx}:{';'.join(dets)}\n")
+    else:
+        fh.write(f"{frame_idx}:\n")
+
+
+def annotate_frame(
+    img,
+    player_boxes: List[Tuple[str, int, int, int, int, float]],
+    ball_boxes: List[Tuple[str, int, int, int, int, float]],
+    possession_box: Optional[Tuple[str, int, int, int, int, float]] = None,
+):
+    annotated = img.copy()
+
+    def _draw(boxes, color):
+        for name, x1, y1, x2, y2, conf in boxes:
+            label = f"{name} {conf:.2f}"
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+            cv2.putText(
+                annotated,
+                label,
+                (x1, max(15, y1 - 5)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
+
+    _draw(ball_boxes, (0, 0, 255))  # red for ball
+    for pb in player_boxes:
+        color = (0, 0, 255) if possession_box is not None and pb == possession_box else (0, 255, 0)
+        _draw([pb], color)
+    return annotated
+
+
+def parse_detection_log(path: Path) -> Dict[int, List[Tuple[str, int, int, int, int, float]]]:
+    """
+    Parse a detection txt in format:
+      frame:class,x1,y1,x2,y2,conf;class,...
+    Returns dict of frame -> list of (name, x1,y1,x2,y2,conf)
+    """
+    out: Dict[int, List[Tuple[str, int, int, int, int, float]]] = {}
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or ":" not in line:
+                continue
+            frame_str, rest = line.split(":", 1)
+            try:
+                frame_idx = int(frame_str)
+            except ValueError:
+                continue
+            entries = []
+            for det_str in rest.split(";"):
+                det_str = det_str.strip()
+                if not det_str:
+                    continue
+                parts = det_str.split(",")
+                if len(parts) < 6:
+                    continue
+                name = parts[0].strip()
+                try:
+                    x1 = int(float(parts[1])); y1 = int(float(parts[2]))
+                    x2 = int(float(parts[3])); y2 = int(float(parts[4]))
+                    conf = float(parts[5])
+                except ValueError:
+                    continue
+                entries.append((name, x1, y1, x2, y2, conf))
+            out[frame_idx] = entries
+    return out
+
+
+def load_sam_predictor(checkpoint: Path, device: str, model_name: str):
+    if SamPredictor is None or sam_model_registry is None:
+        raise ImportError("segment-anything is not installed. Install with `pip install git+https://github.com/facebookresearch/segment-anything.git`.")
+    if model_name not in sam_model_registry:
+        raise ValueError(f"Unsupported SAM model '{model_name}'. Choose from {list(sam_model_registry.keys())}.")
+    model = sam_model_registry[model_name](checkpoint=str(checkpoint))
+    model.to(device=device)
+    return SamPredictor(model)
+
+
+def apply_player_segmentation(
+    frame_bgr: np.ndarray,
+    player_boxes: List[Tuple[str, int, int, int, int, float]],
+    predictor: Optional["SamPredictor"],
+) -> np.ndarray:
+    """Color player pixels blue using SAM masks."""
+    if predictor is None or not player_boxes:
+        return frame_bgr
+
+    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    predictor.set_image(frame_rgb)
+    out = frame_bgr.copy()
+
+    for _, x1, y1, x2, y2, _ in player_boxes:
+        box = np.array([x1, y1, x2, y2], dtype=np.float32)
+        try:
+            masks, scores, _ = predictor.predict(box=box, multimask_output=True)
+        except Exception:
+            continue
+        if masks is None or len(masks) == 0:
+            continue
+        mask = masks[np.argmax(scores)]
+        out[mask] = (255, 0, 0)  # blue in BGR
+    return out
+
+
+def _point_to_rect_distance(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    """Euclidean distance from point to axis-aligned rectangle (0 if inside)."""
+    dx = max(x1 - px, 0.0, px - x2)
+    dy = max(y1 - py, 0.0, py - y2)
+    return float(np.hypot(dx, dy))
+
+
+def select_closest_player_to_ball(
+    player_boxes: List[Tuple[str, int, int, int, int, float]],
+    ball_boxes: List[Tuple[str, int, int, int, int, float]],
+) -> Optional[Tuple[str, int, int, int, int, float]]:
+    """
+    Pick the single player box whose center or boundary is closest to any ball center.
+    Distance metric: min of (player-center distance, point-to-rect distance) to ball center.
+    """
+    if not player_boxes or not ball_boxes:
+        return None
+
+    best = None
+    best_dist = float("inf")
+    for b_name, bx1, by1, bx2, by2, _ in ball_boxes:
+        bc_x = (bx1 + bx2) / 2.0
+        bc_y = (by1 + by2) / 2.0
+        for p in player_boxes:
+            _, px1, py1, px2, py2, _ = p
+            pc_x = (px1 + px2) / 2.0
+            pc_y = (py1 + py2) / 2.0
+            dist_center = float(np.hypot(pc_x - bc_x, pc_y - bc_y))
+            dist_rect = _point_to_rect_distance(bc_x, bc_y, px1, py1, px2, py2)
+            dist = min(dist_center, dist_rect)
+            if dist < best_dist:
+                best_dist = dist
+                best = p
+    return best
+
+
+def crop_around_ball(frame: np.ndarray, ball_box: Tuple[str, int, int, int, int, float], crop_size: int):
+    """Return crop and its top-left offset into the original frame."""
+    h, w = frame.shape[:2]
+    _, x1, y1, x2, y2, _ = ball_box
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    half = crop_size / 2.0
+    left = int(max(0, cx - half))
+    top = int(max(0, cy - half))
+    right = int(min(w, left + crop_size))
+    bottom = int(min(h, top + crop_size))
+    # adjust if near border to keep size if possible
+    if right - left < crop_size and right == w:
+        left = max(0, w - crop_size)
+    if bottom - top < crop_size and bottom == h:
+        top = max(0, h - crop_size)
+    crop = frame[top:bottom, left:right]
+    return crop, left, top
+
+
+def box_iou(a: Tuple[str, int, int, int, int, float], b: Tuple[str, int, int, int, int, float]) -> float:
+    _, ax1, ay1, ax2, ay2, _ = a
+    _, bx1, by1, bx2, by2, _ = b
+    inter_x1 = max(ax1, bx1)
+    inter_y1 = max(ay1, by1)
+    inter_x2 = min(ax2, bx2)
+    inter_y2 = min(ay2, by2)
+    inter_w = max(0, inter_x2 - inter_x1)
+    inter_h = max(0, inter_y2 - inter_y1)
+    inter = inter_w * inter_h
+    area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+    area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
+    denom = area_a + area_b - inter + 1e-6
+    return float(inter / denom) if denom > 0 else 0.0
+
+
+def main():
+    args = parse_args()
+    logging.basicConfig(level=getattr(logging, args.log_level), format="%(asctime)s - %(levelname)s - %(message)s")
+
+    sam_predictor: Optional["SamPredictor"] = None
+    if args.segment_players:
+        if args.sam_checkpoint is None:
+            raise ValueError("--sam-checkpoint is required when --segment-players is set.")
+        sam_predictor = load_sam_predictor(args.sam_checkpoint, args.device, args.sam_model)
+
+    # Always load once to get class names; used for label lookup
+    model = YOLO(str(args.model))
+    names = model.names
+    player_ids = get_player_class_ids(names)
+    ball_ids = get_ball_class_ids(names)
+    logging.info("Loaded model with classes: %s", names)
+    logging.info("Using player class ids: %s", player_ids)
+
+    out_video_path, out_txt_path = ensure_output_paths(args.video, args.output_video, args.output_txt)
+
+    # Probe video for fps/size
+    cap_probe = cv2.VideoCapture(str(args.video))
+    fps = cap_probe.get(cv2.CAP_PROP_FPS) or 30.0
+    width = int(cap_probe.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap_probe.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    frame_count = int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+    cap_probe.release()
+    logging.info("Video fps=%.2f size=%dx%d", fps, width, height)
+
+    writer = cv2.VideoWriter(
+        str(out_video_path),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        fps,
+        (width, height),
+    )
+
+    pbar = tqdm(
+        total=frame_count if frame_count > 0 else None,
+        desc="Tracking frames",
+        unit="frame",
+    )
+    possession_candidate: Optional[Tuple[str, int, int, int, int, float]] = None
+    possession_count = 0
+    possession_active: Optional[Tuple[str, int, int, int, int, float]] = None
+    possession_frames_needed = max(1, int(round(args.possession_window * fps)))
+    possession_lost_needed = max(1, int(round(args.possession_lost_window * fps)))
+    possession_out_count = 0
+    tracked_box: Optional[Tuple[str, int, int, int, int, float]] = None
+
+    use_inputs = args.input_player_detections is not None or args.input_ball_detections is not None
+
+    if use_inputs:
+        player_map = parse_detection_log(args.input_player_detections) if args.input_player_detections else {}
+        ball_map = parse_detection_log(args.input_ball_detections) if args.input_ball_detections else {}
+        cap = cv2.VideoCapture(str(args.video))
+        frame_idx = 0
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            player_boxes: List[Tuple[str, int, int, int, int, float]] = []
+            ball_boxes = ball_map.get(frame_idx, [])
+            # If ball-conditioned detection is requested and we have a ball, run YOLO on the crop
+            if args.ball_conditioned_players and ball_boxes:
+                # pick highest-conf ball
+                ball_boxes_sorted = sorted(ball_boxes, key=lambda b: b[5], reverse=True)
+                ball_sel = ball_boxes_sorted[0]
+                crop, off_x, off_y = crop_around_ball(frame, ball_sel, args.ball_crop_size)
+                yolo_res = model.predict(
+                    source=crop,
+                    imgsz=args.ball_crop_size,
+                    conf=args.conf,
+                    iou=args.iou,
+                    device=args.device,
+                    classes=player_ids,
+                    verbose=False,
+                )
+                for r in yolo_res:
+                    if r.boxes is None or len(r.boxes) == 0:
+                        continue
+                    for b in r.boxes:
+                        x1, y1, x2, y2 = b.xyxy[0].tolist()
+                        conf = float(b.conf[0])
+                        cls_id = int(b.cls[0])
+                        name = names[cls_id]
+                        player_boxes.append((name, int(x1) + off_x, int(y1) + off_y, int(x2) + off_x, int(y2) + off_y, conf))
+            else:
+                player_boxes = player_map.get(frame_idx, [])
+
+            # possession logic with chain tracking of ball-containing boxes
+            possession_box = None
+            if ball_boxes and player_boxes:
+                ball_sel = sorted(ball_boxes, key=lambda b: b[5], reverse=True)[0]
+                bc_x = (ball_sel[1] + ball_sel[3]) / 2.0
+                bc_y = (ball_sel[2] + ball_sel[4]) / 2.0
+                inside_players = [
+                    p for p in player_boxes
+                    if (bc_x >= p[1] and bc_x <= p[3] and bc_y >= p[2] and bc_y <= p[4])
+                ]
+                if inside_players:
+                    best = None
+                    best_iou = -1.0
+                    if tracked_box is not None:
+                        for cand in inside_players:
+                            iou_val = box_iou(tracked_box, cand)
+                            if iou_val > best_iou:
+                                best_iou = iou_val
+                                best = cand
+                        if best is None or best_iou < args.track_iou_threshold:
+                            best = inside_players[0]
+                    else:
+                        best = inside_players[0]
+                    tracked_box = best
+
+                    if possession_active is not None:
+                        # possession already active: keep only if IoU strong; else count toward lost
+                        iou_to_active = box_iou(possession_active, best)
+                        if iou_to_active >= args.track_iou_threshold:
+                            possession_active = best
+                            possession_out_count = 0
+                        else:
+                            possession_out_count += 1
+                            if possession_out_count >= possession_lost_needed:
+                                possession_active = None
+                                possession_out_count = 0
+                                possession_candidate = None
+                                possession_count = 0
+                    else:
+                        # build possession when ball is inside a player box
+                        if possession_candidate is not None and box_iou(possession_candidate, best) >= args.track_iou_threshold:
+                            possession_candidate = best
+                            possession_count += 1
+                        else:
+                            possession_candidate = best
+                            possession_count = 1
+
+                        possession_out_count = 0
+                        if possession_count >= possession_frames_needed:
+                            possession_active = best  # update to current frame box
+                else:
+                    # ball inside nobody: count toward lost if active
+                    tracked_box = None
+                    possession_candidate = None
+                    possession_count = 0
+                    if possession_active is not None:
+                        possession_out_count += 1
+                        if possession_out_count >= possession_lost_needed:
+                            possession_active = None
+                            possession_out_count = 0
+                possession_box = possession_active
+            else:
+                # no ball or no players: count toward lost if active
+                tracked_box = None
+                possession_candidate = None
+                possession_count = 0
+                if possession_active is not None:
+                    possession_out_count += 1
+                    if possession_out_count >= possession_lost_needed:
+                        possession_active = None
+                        possession_out_count = 0
+                possession_box = possession_active
+
+            # Remap possession box to current frame detection for drawing
+            if possession_active is not None and player_boxes:
+                best_draw = None
+                best_draw_iou = -1.0
+                for pb in player_boxes:
+                    iou_val = box_iou(possession_active, pb)
+                    if iou_val > best_draw_iou:
+                        best_draw_iou = iou_val
+                        best_draw = pb
+                if best_draw is not None and best_draw_iou >= args.track_iou_threshold:
+                    possession_box = best_draw
+
+            seg_target = select_closest_player_to_ball(player_boxes, ball_boxes)
+            seg_boxes = [seg_target] if seg_target is not None else []
+            frame_to_draw = apply_player_segmentation(frame, seg_boxes, sam_predictor)
+            annotated = annotate_frame(frame_to_draw, player_boxes, ball_boxes, possession_box=possession_box)
+            writer.write(annotated)
+            frame_idx += 1
+            pbar.update(1)
+        cap.release()
+    else:
+        with out_txt_path.open("w", encoding="utf-8") as fh:
+            frame_idx = 0
+            for result in model.track(
+                source=str(args.video),
+                stream=True,
+                conf=args.conf,
+                iou=args.iou,
+                device=args.device,
+                tracker=args.tracker,
+                verbose=False,
+                persist=True,
+            ):
+                img = result.orig_img
+                boxes = result.boxes
+                det_strings: List[str] = []
+                player_boxes: List[Tuple[str, int, int, int, int, float]] = []
+                ball_boxes: List[Tuple[str, int, int, int, int, float]] = []
+
+                if boxes is not None and len(boxes) > 0:
+                    for box in boxes:
+                        cls_id = int(box.cls[0])
+                        x1, y1, x2, y2 = box.xyxy[0].tolist()
+                        conf = float(box.conf[0])
+                        name = names[cls_id]
+                        entry = (name, int(x1), int(y1), int(x2), int(y2), conf)
+                        if cls_id in player_ids:
+                            player_boxes.append(entry)
+                            det_strings.append(f"{name},{int(x1)},{int(y1)},{int(x2)},{int(y2)},{conf:.3f}")
+                        if cls_id in ball_ids:
+                            ball_boxes.append(entry)
+
+                write_detection_line(fh, frame_idx, det_strings)
+
+                seg_target = select_closest_player_to_ball(player_boxes, ball_boxes)
+                seg_boxes = [seg_target] if seg_target is not None else []
+                frame_seg = apply_player_segmentation(img, seg_boxes, sam_predictor)
+                annotated = annotate_frame(frame_seg, player_boxes, ball_boxes, possession_box=possession_active)
+                writer.write(annotated)
+                frame_idx += 1
+                pbar.update(1)
+
+    writer.release()
+    pbar.close()
+    logging.info("Saved annotated video to %s", out_video_path)
+    logging.info("Saved detections to %s", out_txt_path)
+
+
+if __name__ == "__main__":
+    main()
+
+

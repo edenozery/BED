@@ -1,0 +1,1054 @@
+#!/usr/bin/env python3
+"""
+End-to-end basketball event pipeline for macOS/CPU/MPS.
+
+Steps per video:
+1) Split into sliding windows (default 6s window, 2s stride).
+2) For every frame, run YOLO ball detection (keep top-confidence ball box).
+3) Crop around the detected ball, normalize, and extract a 512D ResNet embedding.
+4) For each window, resample embeddings to the model's expected length (150) and
+   run the LSTM classifier to get shot probabilities.
+
+Defaults:
+  YOLO: /Users/eden/projects/BED/basketball_detector/train3/weights/best.pt
+  Shot model: /Users/eden/projects/BED/shot_detection_models/resnet_lstm_20251210_174705/best_model.pt
+
+Outputs: prints per-window probabilities and optionally saves a JSON file.
+"""
+
+import argparse
+import json
+import logging
+from pathlib import Path
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple, Set
+
+import cv2
+import math
+import numpy as np
+import torch
+import torch.nn as nn
+from torchvision import models
+from tqdm import tqdm
+from ultralytics import YOLO
+
+try:
+    from bed_pipeline.window_ball_tracker import track_window, TrackDet
+except ImportError:
+    # Fallback for when running pipeline.py directly
+    from window_ball_tracker import track_window, TrackDet
+
+# ------------------------------------------------------------------------------
+# Model definition (matches training in train_shot_resnet_lstm.py)
+# ------------------------------------------------------------------------------
+
+
+class ShotDetectorResNetLSTM(nn.Module):
+    """ResNet-18 + bidirectional LSTM shot detector."""
+
+    def __init__(self, hidden_dim: int = 128, num_layers: int = 1, num_classes: int = 2, dropout: float = 0.3):
+        super().__init__()
+        resnet = models.resnet18(weights=models.ResNet18_Weights.IMAGENET1K_V1)
+        self.resnet = nn.Sequential(*list(resnet.children())[:-1])  # (B, 512, 1, 1)
+        self.resnet_features = 512
+
+        self.lstm = nn.LSTM(
+            input_size=self.resnet_features,
+            hidden_size=hidden_dim,
+            num_layers=num_layers,
+            batch_first=True,
+            bidirectional=True,
+            dropout=dropout if num_layers > 1 else 0.0,
+        )
+
+        self.classifier = nn.Sequential(
+            nn.Linear(2 * hidden_dim, 64),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(64, num_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: (B, T, 3, H, W)
+        Returns:
+            logits: (B, num_classes)
+        """
+        b, t, c, h, w = x.shape
+        x = x.view(b * t, c, h, w)
+        feats = self.resnet(x).view(b, t, -1)  # (B, T, 512)
+        lstm_out, _ = self.lstm(feats)
+        last = lstm_out[:, -1, :]
+        return self.classifier(last)
+
+
+# ------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------
+
+IMAGENET_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
+IMAGENET_STD = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+
+
+def select_device(device_arg: str) -> torch.device:
+    """Pick device with preference cuda > mps > cpu when auto."""
+    if device_arg != "auto":
+        return torch.device(device_arg)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def load_shot_model(model_path: Path, device: torch.device) -> ShotDetectorResNetLSTM:
+    """Load the trained ResNet+LSTM model with checkpoint-aware config."""
+    checkpoint = torch.load(model_path, map_location=device, weights_only=False)
+    config = checkpoint.get("config", {})
+    hidden_dim = config.get("hidden_dim", 128)
+    num_layers = config.get("num_layers", 1)
+    dropout = config.get("dropout", 0.3)
+    num_classes = config.get("num_classes", 2)
+
+    model = ShotDetectorResNetLSTM(
+        hidden_dim=hidden_dim,
+        num_layers=num_layers,
+        num_classes=num_classes,
+        dropout=dropout,
+    )
+    model.load_state_dict(checkpoint["model_state_dict"])
+    model.to(device)
+    model.eval()
+    return model
+
+
+def load_yolo(model_path: Path, device: torch.device) -> YOLO:
+    """Load YOLO weights and move to device."""
+    yolo = YOLO(str(model_path))
+    try:
+        yolo.to(device)
+    except Exception:
+        # ultralytics handles device internally; fallback silently on CPU if needed
+        logging.warning("Falling back to YOLO default device.")
+    return yolo
+
+
+def detect_ball(yolo: YOLO, frame: np.ndarray, conf_thres: float) -> Optional[Tuple[int, int, int, int, float]]:
+    """Return xyxy + conf for highest-confidence ball detection (class 0)."""
+    results = yolo(frame, conf=conf_thres, verbose=False)[0]
+    return extract_box_from_result(results, conf_thres)
+
+
+def extract_box_from_result(result, conf_thres: float) -> Optional[Tuple[int, int, int, int, float]]:
+    """Extract xyxy + conf for highest-confidence ball detection (class 0) from YOLO result."""
+    if result.boxes is None or len(result.boxes) == 0:
+        return None
+
+    boxes = result.boxes
+    # Filter to ball class (0); if absent, allow any class to avoid empty frames
+    cls = boxes.cls.cpu().numpy().astype(int)
+    conf = boxes.conf.cpu().numpy()
+    xyxy = boxes.xyxy.cpu().numpy()
+
+    ball_indices = np.where(cls == 0)[0]
+    candidates = ball_indices if len(ball_indices) else np.arange(len(boxes))
+    best_idx = candidates[np.argmax(conf[candidates])]
+    x1, y1, x2, y2 = xyxy[best_idx].astype(int)
+    return x1, y1, x2, y2, float(conf[best_idx])
+
+
+def crop_ball(
+    frame: np.ndarray,
+    box: Optional[Tuple[int, int, int, int, float]],
+    context: float,
+    out_size: int,
+    fallback_box: Optional[Tuple[int, int, int, int, float]] = None,
+) -> np.ndarray:
+    """
+    Crop around the ball center with a fixed square size (min(h,w)//8).
+    When a detection exists we center on it. Otherwise we reuse the last known
+    detection center, falling back to the image center if no prior detection.
+    """
+    h, w = frame.shape[:2]
+    side = max(1, min(h, w) // 2)
+    center_box = box if box is not None else fallback_box
+    if center_box is not None:
+        cx = (center_box[0] + center_box[2]) / 2.0
+        cy = (center_box[1] + center_box[3]) / 2.0
+    else:
+        cx = w / 2.0
+        cy = h / 2.0
+
+    half = side / 2.0
+    x1 = int(max(0, math.floor(cx - half)))
+    y1 = int(max(0, math.floor(cy - half)))
+    x2 = int(min(w, math.ceil(cx + half)))
+    y2 = int(min(h, math.ceil(cy + half)))
+
+    if x2 <= x1:
+        x2 = min(w, x1 + 1)
+    if y2 <= y1:
+        y2 = min(h, y1 + 1)
+
+    crop = frame[y1:y2, x1:x2]
+    if crop.size == 0:
+        crop = frame  # fallback to whole frame if something went wrong
+    return cv2.resize(crop, (out_size, out_size), interpolation=cv2.INTER_LINEAR)
+
+
+def preprocess_crop(crop_bgr: np.ndarray) -> torch.Tensor:
+    """BGR -> RGB, float, normalize to ImageNet stats."""
+    crop_rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+    tensor = torch.from_numpy(crop_rgb).permute(2, 0, 1).float() / 255.0
+    return (tensor - IMAGENET_MEAN) / IMAGENET_STD
+
+
+@dataclass
+class DetectionInfo:
+    frame_idx: int
+    box: Optional[Tuple[int, int, int, int, float]]
+    embedding: Optional[np.ndarray]
+    conf: float
+
+
+def draw_detection(
+    frame: np.ndarray,
+    box: Optional[Tuple[int, int, int, int, float]],
+    status: str,
+    show_shot: bool,
+) -> np.ndarray:
+    """Draw bounding box + label depending on status."""
+    annotated = frame.copy()
+    if box is not None:
+        x1, y1, x2, y2, conf = box
+        if status == "removed":
+            color = (0, 0, 255)  # red
+            label = "ball_removed"
+        elif status == "interpolated":
+            color = (255, 0, 0)  # blue
+            label = "ball_inter"
+        elif status == "ball_last":
+            color = (128, 0, 128)  # purple
+            label = "ball_last"
+        else:
+            color = (0, 255, 0)  # green
+            label = f"ball {conf:.2f}"
+
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(
+            annotated,
+            label,
+            (x1, max(20, y1 - 10)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.6,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
+    if show_shot:
+        cv2.putText(
+            annotated,
+            "SHOT DETECTED",
+            (40, 80),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            2.2,
+            (0, 0, 255),
+            6,
+            cv2.LINE_AA,
+        )
+    return annotated
+
+
+def create_writer(path: Path, fps: float, width: int, height: int):
+    """Create an MP4 writer."""
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(path), fourcc, fps, (width, height))
+    return writer
+
+
+# ------------------------------------------------------------------------------
+# Tracking utilities
+# ------------------------------------------------------------------------------
+
+
+def _box_to_state(box: Tuple[int, int, int, int, float]) -> np.ndarray:
+    x1, y1, x2, y2, _ = box
+    cx = (x1 + x2) / 2.0
+    cy = (y1 + y2) / 2.0
+    w = x2 - x1
+    h = y2 - y1
+    return np.array([cx, cy, w, h], dtype=np.float32)
+
+
+def _state_to_box(state: np.ndarray, conf: float) -> Tuple[int, int, int, int, float]:
+    cx, cy, w, h = state
+    x1 = int(cx - w / 2)
+    y1 = int(cy - h / 2)
+    x2 = int(cx + w / 2)
+    y2 = int(cy + h / 2)
+    return x1, y1, x2, y2, conf
+
+
+def run_kalman_gated(
+    detections: List[Optional[Tuple[int, int, int, int, float]]],
+    fps: float,
+    window_sec: float,
+) -> List[Optional[Tuple[int, int, int, int, float]]]:
+    """Kalman-style tracker with heuristic gating to reject outliers and fill gaps."""
+    dt = 1.0 / max(fps, 1e-3)
+    state: Optional[np.ndarray] = None  # [cx, cy, w, h, vx, vy, vw, vh]
+    boxes_trk: List[Optional[Tuple[int, int, int, int, float]]] = []
+
+    # Motion / update matrices
+    F = np.eye(8, dtype=np.float32)
+    for i in range(4):
+        F[i, i + 4] = dt
+    H = np.zeros((4, 8), dtype=np.float32)
+    H[0, 0] = H[1, 1] = H[2, 2] = H[3, 3] = 1.0
+    Q = np.eye(8, dtype=np.float32) * 0.01  # process noise
+    R = np.eye(4, dtype=np.float32) * 1.0   # measurement noise
+    P = np.eye(8, dtype=np.float32)
+
+    max_jump = 120.0  # pixels; gating for outliers
+
+    for det in detections:
+        # Predict
+        if state is not None:
+            state = F @ state
+            P = F @ P @ F.T + Q
+
+        if det is None:
+            # No measurement, use prediction if exists
+            if state is None:
+                boxes_trk.append(None)
+            else:
+                boxes_trk.append(_state_to_box(state[:4], conf=0.0))
+            continue
+
+        z = _box_to_state(det)  # measurement
+
+        if state is None:
+            # Initialize
+            state = np.concatenate([z, np.zeros(4, dtype=np.float32)])
+            boxes_trk.append(det)
+            continue
+
+        # Innovation
+        y = z - (H @ state)
+        jump = float(np.linalg.norm(y[:2]))
+        conf = det[4]
+        alpha = 1.0
+        if jump > max_jump:
+            alpha *= 0.2
+        if conf < 0.2:
+            alpha *= 0.5
+
+        # Kalman update with gating
+        S = H @ P @ H.T + R
+        K = P @ H.T @ np.linalg.inv(S)
+        state = state + alpha * (K @ y)
+        P = (np.eye(8, dtype=np.float32) - K @ H) @ P
+
+        boxes_trk.append(_state_to_box(state[:4], conf=conf))
+
+    # Simple smoothing over a window to reduce jitter
+    smooth = int(max(1, round(window_sec * fps / 6)))
+    if smooth > 1:
+        cx, cy, w, h, confs = [], [], [], [], []
+        for b in boxes_trk:
+            if b is None:
+                cx.append(np.nan); cy.append(np.nan); w.append(np.nan); h.append(np.nan); confs.append(0.0)
+            else:
+                c = _box_to_state(b)
+                cx.append(c[0]); cy.append(c[1]); w.append(c[2]); h.append(c[3]); confs.append(b[4])
+        def _filt(arr):
+            out = []
+            for i in range(len(arr)):
+                lo = max(0, i - smooth)
+                hi = min(len(arr), i + smooth + 1)
+                window = [v for v in arr[lo:hi] if not np.isnan(v)]
+                out.append(np.median(window) if window else np.nan)
+            return out
+        cx_f, cy_f, w_f, h_f = _filt(cx), _filt(cy), _filt(w), _filt(h)
+        boxes_trk = []
+        for i in range(len(cx_f)):
+            if np.isnan(cx_f[i]) or np.isnan(cy_f[i]) or np.isnan(w_f[i]) or np.isnan(h_f[i]):
+                boxes_trk.append(None)
+            else:
+                boxes_trk.append(_state_to_box(np.array([cx_f[i], cy_f[i], w_f[i], h_f[i]]), confs[i]))
+
+    return boxes_trk
+
+
+def run_neural_smoother(
+    infos: List[DetectionInfo],
+    fps: float,
+    window_sec: float,
+    interp_gap_sec: float,
+    similarity_threshold: float = 0.65,
+) -> Tuple[List[Optional[Tuple[int, int, int, int, float]]], List[Optional[np.ndarray]], List[str]]:
+    """Keep detections from the largest embedding cluster and interpolate between them."""
+    max_gap = max(1, int(round(interp_gap_sec * fps)))
+    embed_indices = [i for i, info in enumerate(infos) if info.embedding is not None]
+
+    if not embed_indices:
+        statuses = ["detected" if info.box is not None else "none" for info in infos]
+        return [info.box for info in infos], [info.embedding for info in infos], statuses
+
+    # Build similarity graph
+    neighbors: Dict[int, List[int]] = {i: [] for i in embed_indices}
+    for idx in embed_indices:
+        for jdx in embed_indices:
+            if jdx <= idx:
+                continue
+            emb_i = infos[idx].embedding
+            emb_j = infos[jdx].embedding
+            if emb_i is None or emb_j is None:
+                continue
+            sim = float(
+                np.dot(emb_i, emb_j)
+                / (np.linalg.norm(emb_i) * np.linalg.norm(emb_j) + 1e-6)
+            )
+            if sim >= similarity_threshold:
+                neighbors[idx].append(jdx)
+                neighbors[jdx].append(idx)
+
+    # Find largest connected component via BFS (clusters include self)
+    visited = set()
+    clusters: List[List[int]] = []
+    for idx in embed_indices:
+        if idx in visited:
+            continue
+        stack = [idx]
+        component = []
+        while stack:
+            node = stack.pop()
+            if node in visited:
+                continue
+            visited.add(node)
+            component.append(node)
+            for nbr in neighbors.get(node, []):
+                if nbr not in visited:
+                    stack.append(nbr)
+        clusters.append(component)
+
+    if not clusters:
+        accepted = []
+    else:
+        largest = max(clusters, key=len)
+        accepted = sorted(largest)
+
+    statuses: List[str] = ["none"] * len(infos)
+    boxes: List[Optional[Tuple[int, int, int, int, float]]] = [None] * len(infos)
+    embeddings: List[Optional[np.ndarray]] = [None] * len(infos)
+    for i in accepted:
+        info = infos[i]
+        if info.box is not None:
+            boxes[i] = info.box
+            embeddings[i] = info.embedding
+            statuses[i] = "accepted"
+
+    for i, info in enumerate(infos):
+        if info.box is not None and statuses[i] == "none":
+            statuses[i] = "removed"
+
+    # Interpolate between accepted detections up to gap limit
+    for k in range(len(accepted) - 1):
+        i1 = accepted[k]
+        i2 = accepted[k + 1]
+        gap = i2 - i1 - 1
+        if gap <= 0 or gap > max_gap:
+            continue
+        box1 = boxes[i1]
+        box2 = boxes[i2]
+        if box1 is None or box2 is None:
+            continue
+        state1 = _box_to_state(box1)
+        state2 = _box_to_state(box2)
+        for j in range(i1 + 1, i2):
+            t = (j - i1) / (i2 - i1)
+            interp_state = state1 * (1 - t) + state2 * t
+            conf = box1[4] * (1 - t) + box2[4] * t
+            boxes[j] = _state_to_box(interp_state, conf)
+            emb1 = embeddings[i1]
+            emb2 = embeddings[i2]
+            if emb1 is not None and emb2 is not None:
+                embeddings[j] = emb1 * (1 - t) + emb2 * t
+                statuses[j] = "interpolated"
+
+    return boxes, embeddings, statuses
+
+
+def apply_tracking(
+    infos: List[DetectionInfo],
+    fps: float,
+    mode: str,
+    window_sec: float,
+    interp_gap_sec: float,
+    similarity_threshold: float,
+) -> Tuple[List[Optional[Tuple[int, int, int, int, float]]], List[Optional[np.ndarray]], List[str], dict]:
+    empty_stats = {}
+    if mode == "none":
+        boxes = [info.box for info in infos]
+        embeddings = [info.embedding for info in infos]
+        statuses = ["detected" if info.box is not None else "none" for info in infos]
+        return boxes, embeddings, statuses, empty_stats
+    if mode == "kalman":
+        logging.info("Stage 2: Tracking (Kalman + gate)")
+        boxes = run_kalman_gated([info.box for info in infos], fps=fps, window_sec=window_sec)
+        embeddings = [info.embedding if box is not None else None for info, box in zip(infos, boxes)]
+        statuses = ["accepted" if box is not None else "none" for box in boxes]
+        return boxes, embeddings, statuses, empty_stats
+    if mode == "neural":
+        logging.info("Stage 2: Tracking (neural smoothing + embeddings)")
+        boxes, embeddings, statuses = run_neural_smoother(
+            infos,
+            fps=fps,
+            window_sec=window_sec,
+            interp_gap_sec=interp_gap_sec,
+            similarity_threshold=similarity_threshold,
+        )
+        return boxes, embeddings, statuses, empty_stats
+    if mode == "window":
+        # Note: This function is called per window when tracking_mode == "window"
+        # window_sec is the size of the current window being processed
+        track_dets = [
+            TrackDet(frame_idx=i, box=info.box, embedding=info.embedding)
+            for i, info in enumerate(infos)
+        ]
+        gap_max = int(max(1, round(window_sec * fps)))  # gap_max is based on window size
+        gap_fill_max = int(max(1, round(interp_gap_sec * fps)))
+        # Reasonable defaults; can be surfaced later if needed
+        v_max = 80.0  # pixels per frame
+        v_max = 30.0
+        similarity_threshold = 0.4
+        gap_max = 20
+        boxes, statuses, stats = track_window(
+            track_dets,
+            fps=fps,
+            v_max=v_max,
+            gap_max=gap_max,
+            gap_fill_max=gap_fill_max,
+            sim_min=similarity_threshold,
+        )
+        embeddings = [info.embedding if box is not None else None for info, box in zip(infos, boxes)]
+        return boxes, embeddings, statuses, stats
+    raise ValueError(f"Unknown tracking mode: {mode}")
+
+
+def sample_to_length(seq: List[np.ndarray], target_len: int) -> np.ndarray:
+    """Uniformly sample or pad a list of vectors to target length."""
+    if not seq:
+        return np.zeros((target_len, 512), dtype=np.float32)
+    if len(seq) >= target_len:
+        idx = np.linspace(0, len(seq) - 1, target_len).astype(int)
+        return np.stack([seq[i] for i in idx], axis=0)
+    # Pad by repeating last embedding
+    pad_count = target_len - len(seq)
+    return np.concatenate([np.stack(seq, axis=0), np.repeat(seq[-1][None, :], pad_count, axis=0)], axis=0)
+
+
+def extract_embeddings(
+    model: ShotDetectorResNetLSTM,
+    crops: List[torch.Tensor],
+    device: torch.device,
+) -> List[np.ndarray]:
+    """Run ResNet once per frame to get 512D embeddings."""
+    embeddings = []
+    with tqdm(total=len(crops), desc="Extracting embeddings", unit="frame") as bar:
+        for crop in crops:
+            with torch.no_grad():
+                feat = model.resnet(crop.unsqueeze(0).to(device))  # (1,512,1,1)
+            embeddings.append(feat.view(-1).cpu().numpy().astype(np.float32))
+            bar.update(1)
+    return embeddings
+
+
+def run_windows(
+    embeddings: List[np.ndarray],
+    fps: float,
+    window_sec: float,
+    stride_sec: float,
+    target_len: int,
+    model: ShotDetectorResNetLSTM,
+    device: torch.device,
+    shot_threshold: float,
+) -> List[dict]:
+    """Slide over embeddings and run LSTM classifier."""
+    window_frames = max(1, int(window_sec * fps))
+    stride_frames = max(1, int(stride_sec * fps))
+
+    results = []
+    total_frames = len(embeddings)
+    windows = []
+    start = 0
+    while start < total_frames:
+        end = min(total_frames, start + window_frames)
+        windows.append((start, end))
+        start += stride_frames
+
+    logging.info("Stage 3: Classifying %d sliding windows", len(windows))
+    with tqdm(total=len(windows), desc="Classifying windows", unit="window") as bar:
+        for start_idx, end_idx in windows:
+            window_embeds = embeddings[start_idx:end_idx]
+            window_resampled = sample_to_length(window_embeds, target_len)  # (T,512)
+            with torch.no_grad():
+                feats = torch.from_numpy(window_resampled).unsqueeze(0).to(device)  # (1,T,512)
+                lstm_out, _ = model.lstm(feats)
+                logits = model.classifier(lstm_out[:, -1, :])
+                prob = torch.softmax(logits, dim=1)[0, 1].item()
+
+            results.append(
+                {
+                    "start_frame": int(start_idx),
+                    "end_frame": int(end_idx - 1),
+                    "start_time": start_idx / fps,
+                    "end_time": end_idx / fps,
+                    "shot_prob": prob,
+                    "is_shot": prob >= shot_threshold,
+                }
+            )
+            bar.update(1)
+
+    return results
+
+
+# ------------------------------------------------------------------------------
+# Main pipeline
+# ------------------------------------------------------------------------------
+
+
+def process_video(
+    video_path: Path,
+    yolo_model_path: Path,
+    shot_model_path: Path,
+    device_str: str,
+    window_sec: float,
+    stride_sec: float,
+    conf_thres: float,
+    context: float,
+    crop_size: int,
+    shot_threshold: float,
+    output_json: Optional[Path],
+    output_video: Optional[Path],
+    tracking_mode: str,
+    tracking_window: float,
+    tracking_interp_gap: float,
+    tracking_similarity_threshold: float,
+    fill_no_detection_frames_with_last: bool,
+) -> List[dict]:
+    device = select_device(device_str)
+    logging.info("Using device: %s", device)
+
+    yolo = load_yolo(yolo_model_path, device)
+    shot_model = load_shot_model(shot_model_path, device)
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise RuntimeError(f"Cannot open video: {video_path}")
+
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    logging.info("Video: %s | fps=%.2f | frames=%d", video_path.name, fps, total_frames)
+
+    frame_idx = 0
+
+    logging.info("Stage 1: Running YOLO ball detection on %d frames", total_frames)
+    detection_bar = tqdm(total=total_frames, desc="Detecting frames", unit="frame")
+    detection_info: List[DetectionInfo] = []
+    
+    # Batch processing parameters
+    # Process frames in batches for better GPU utilization
+    # Adjust batch_size based on GPU memory: larger batches = faster but more memory
+    batch_size = 32  # Good default for most GPUs; increase if you have more VRAM
+    
+    frames_batch = []
+    frame_indices_batch = []
+    frame_idx = 0
+    
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        
+        frames_batch.append(frame)
+        frame_indices_batch.append(frame_idx)
+        frame_idx += 1
+        
+        # Process batch when it's full or at end of video
+        if len(frames_batch) >= batch_size:
+            # Process batch through YOLO
+            batch_results = yolo(frames_batch, conf=conf_thres, verbose=False)
+            
+            # Process each frame's results
+            for i, (frame, result) in enumerate(zip(frames_batch, batch_results)):
+                idx = frame_indices_batch[i]
+                box = extract_box_from_result(result, conf_thres)
+                embedding = None
+                if box is not None:
+                    crop = crop_ball(frame, box, context=context, out_size=crop_size)
+                    crop_tensor = preprocess_crop(crop)
+                    with torch.no_grad():
+                        feat = shot_model.resnet(crop_tensor.unsqueeze(0).to(device))
+                    embedding = feat.view(-1).cpu().numpy().astype(np.float32)
+                detection_info.append(
+                    DetectionInfo(
+                        frame_idx=idx,
+                        box=box,
+                        embedding=embedding,
+                        conf=box[4] if box is not None else 0.0,
+                    )
+                )
+                detection_bar.update(1)
+            
+            # Clear batch
+            frames_batch = []
+            frame_indices_batch = []
+    
+    # Process remaining frames in batch
+    if frames_batch:
+        batch_results = yolo(frames_batch, conf=conf_thres, verbose=False)
+        for i, (frame, result) in enumerate(zip(frames_batch, batch_results)):
+            idx = frame_indices_batch[i]
+            box = extract_box_from_result(result, conf_thres)
+            embedding = None
+            if box is not None:
+                crop = crop_ball(frame, box, context=context, out_size=crop_size)
+                crop_tensor = preprocess_crop(crop)
+                with torch.no_grad():
+                    feat = shot_model.resnet(crop_tensor.unsqueeze(0).to(device))
+                embedding = feat.view(-1).cpu().numpy().astype(np.float32)
+            detection_info.append(
+                DetectionInfo(
+                    frame_idx=idx,
+                    box=box,
+                    embedding=embedding,
+                    conf=box[4] if box is not None else 0.0,
+                )
+            )
+            detection_bar.update(1)
+    
+    detection_bar.close()
+    cap.release()
+
+    total_frames = len(detection_info)
+
+    logging.info("Frames detected: %d", len(detection_info))
+
+    # Tracking stage - apply per window if using windowed tracking
+    if tracking_mode == "window":
+        logging.info("Stage 2: Tracking (windowed DP tracker) - processing per window")
+        window_frames = max(1, int(tracking_window * fps))
+        stride_frames = max(1, int(stride_sec * fps))
+        
+        # Create windows (same logic as run_windows)
+        windows = []
+        start = 0
+        while start < total_frames:
+            end = min(total_frames, start + window_frames)
+            windows.append((start, end))
+            start += stride_frames
+        
+        logging.info("Processing %d tracking windows", len(windows))
+        
+        # Initialize output arrays
+        tracked_boxes = [None] * total_frames
+        tracked_embeddings = [None] * total_frames
+        tracked_statuses = ["none"] * total_frames
+        frame_centrality = [-float('inf')] * total_frames  # Track which window is most central for each frame
+        
+        # Aggregate statistics across all windows
+        aggregate_stats = {
+            'total_detections': 0,
+            'accepted': 0,
+            'removed': 0,
+            'interpolated': 0,
+            'removed_no_edge_to_accepted': 0,
+            'removed_failed_velocity_to_accepted': 0,
+            'removed_failed_similarity_to_accepted': 0,
+        }
+        
+        # Process each window
+        with tqdm(total=len(windows), desc="Tracking windows", unit="window") as bar:
+            for win_start, win_end in windows:
+                # Extract window data
+                window_infos = detection_info[win_start:win_end]
+                # Adjust frame indices to be relative to window start
+                window_infos_adjusted = [
+                    DetectionInfo(
+                        frame_idx=i - win_start,
+                        box=info.box,
+                        embedding=info.embedding,
+                        conf=info.conf,
+                    )
+                    for i, info in enumerate(window_infos, start=win_start)
+                ]
+                
+                # Apply tracking to this window
+                win_boxes, win_embeddings, win_statuses, win_stats = apply_tracking(
+                    window_infos_adjusted,
+                    fps=fps,
+                    mode=tracking_mode,
+                    window_sec=tracking_window,
+                    interp_gap_sec=tracking_interp_gap,
+                    similarity_threshold=tracking_similarity_threshold,
+                )
+                
+                # Aggregate statistics
+                aggregate_stats['total_detections'] += win_stats.get('total_detections', 0)
+                aggregate_stats['accepted'] += win_stats.get('accepted', 0)
+                aggregate_stats['removed'] += win_stats.get('removed', 0)
+                aggregate_stats['interpolated'] += win_stats.get('interpolated', 0)
+                aggregate_stats['removed_no_edge_to_accepted'] += win_stats.get('removed_no_edge_to_accepted', 0)
+                aggregate_stats['removed_failed_velocity_to_accepted'] += win_stats.get('removed_failed_velocity_to_accepted', 0)
+                aggregate_stats['removed_failed_similarity_to_accepted'] += win_stats.get('removed_failed_similarity_to_accepted', 0)
+                
+                # For overlapping regions, use the result from the window where the frame is more central
+                win_center = (win_start + win_end) / 2
+                for i in range(win_start, win_end):
+                    frame_in_window = i - win_start
+                    if frame_in_window < len(win_boxes):
+                        # Calculate centrality: negative distance from window center (higher = more central)
+                        centrality = -abs(i - win_center)
+                        
+                        # Only update if this window is more central than previous assignment
+                        if tracked_boxes[i] is None or centrality > frame_centrality[i]:
+                            tracked_boxes[i] = win_boxes[frame_in_window]
+                            tracked_embeddings[i] = win_embeddings[frame_in_window] if frame_in_window < len(win_embeddings) else None
+                            tracked_statuses[i] = win_statuses[frame_in_window] if frame_in_window < len(win_statuses) else "none"
+                            frame_centrality[i] = centrality
+                
+                bar.update(1)
+        
+        # Print aggregate statistics
+        if aggregate_stats['total_detections'] > 0:
+            logging.info(
+                f"Tracking aggregate stats (across all windows): "
+                f"{aggregate_stats['total_detections']:,} total detections | "
+                f"Accepted: {aggregate_stats['accepted']:,} ({100*aggregate_stats['accepted']/aggregate_stats['total_detections']:.1f}%) | "
+                f"Removed: {aggregate_stats['removed']:,} ({100*aggregate_stats['removed']/aggregate_stats['total_detections']:.1f}%) | "
+                f"Interpolated: {aggregate_stats['interpolated']:,} frames"
+            )
+            if aggregate_stats['removed'] > 0:
+                logging.info(
+                    f"  Removed detections analysis: "
+                    f"{aggregate_stats['removed_no_edge_to_accepted']:,} had no valid edge to accepted path | "
+                    f"{aggregate_stats['removed_failed_velocity_to_accepted']:,} failed velocity constraint to accepted | "
+                    f"{aggregate_stats['removed_failed_similarity_to_accepted']:,} failed similarity constraint to accepted"
+                )
+    else:
+        # For non-windowed tracking modes, apply to entire video
+        tracked_boxes, tracked_embeddings, tracked_statuses, _ = apply_tracking(
+            detection_info,
+            fps=fps,
+            mode=tracking_mode,
+            window_sec=tracking_window,
+            interp_gap_sec=tracking_interp_gap,
+            similarity_threshold=tracking_similarity_threshold,
+        )
+
+    if fill_no_detection_frames_with_last:
+        last_box: Optional[Tuple[int, int, int, int, float]] = None
+        last_embedding: Optional[np.ndarray] = None
+        for idx in range(total_frames):
+            if tracked_boxes[idx] is not None:
+                last_box = tracked_boxes[idx]
+                last_embedding = tracked_embeddings[idx]
+                continue
+            if tracked_statuses[idx] == "none" and last_box is not None:
+                tracked_boxes[idx] = last_box
+                tracked_embeddings[idx] = last_embedding
+                tracked_statuses[idx] = "ball_last"
+
+    # Re-open video to extract crops using tracked boxes
+    logging.info("Stage 3: Extracting crops from tracked boxes")
+    cap = cv2.VideoCapture(str(video_path))
+    crops: List[torch.Tensor] = []
+    crop_bar = tqdm(total=total_frames, desc="Cropping frames", unit="frame")
+    idx = 0
+    last_crop: Optional[torch.Tensor] = None
+    last_detection_box: Optional[Tuple[int, int, int, int, float]] = None
+    while True:
+        ret, frame = cap.read()
+        if not ret or idx >= len(tracked_boxes):
+            break
+        box = tracked_boxes[idx]
+        crop = crop_ball(
+            frame,
+            box,
+            context=context,
+            out_size=crop_size,
+            fallback_box=last_detection_box,
+        )
+        if box is not None:
+            last_detection_box = box
+        crop_tensor = preprocess_crop(crop)
+        if box is None and last_crop is not None:
+            crop_tensor = last_crop
+        crops.append(crop_tensor)
+        last_crop = crop_tensor
+        idx += 1
+        crop_bar.update(1)
+    crop_bar.close()
+    cap.release()
+
+    embeddings = extract_embeddings(shot_model, crops, device)
+    results = run_windows(
+        embeddings=embeddings,
+        fps=fps,
+        window_sec=window_sec,
+        stride_sec=stride_sec,
+        target_len=150,
+        model=shot_model,
+        device=device,
+        shot_threshold=shot_threshold,
+    )
+
+    # Mark frames where we should display the "shot detected" banner (1 second each)
+    shot_frames: Set[int] = set()
+    one_second = int(max(1, round(fps)))
+    for r in results:
+        if r["is_shot"]:
+            center = (r["start_frame"] + r["end_frame"]) // 2
+            for f in range(center, min(center + one_second, total_frames)):
+                shot_frames.add(f)
+
+    if output_json:
+        output_json.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_json, "w") as f:
+            json.dump(results, f, indent=2)
+        logging.info("Saved results to %s", output_json)
+
+    if output_video:
+        output_video.parent.mkdir(parents=True, exist_ok=True)
+        width = int(frame_width)
+        height = int(frame_height)
+        writer = create_writer(output_video, fps, width, height)
+        cap = cv2.VideoCapture(str(video_path))
+        idx = 0
+        while True:
+            ret, frame = cap.read()
+            if not ret or idx >= len(tracked_boxes):
+                break
+            status = tracked_statuses[idx] if idx < len(tracked_statuses) else "none"
+            if status == "removed":
+                render_box = detection_info[idx].box
+            else:
+                render_box = tracked_boxes[idx]
+            annotated = draw_detection(frame, render_box, status, idx in shot_frames)
+            writer.write(annotated)
+            idx += 1
+        cap.release()
+        writer.release()
+        logging.info("Saved annotated video to %s", output_video)
+
+    return results
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Basketball event pipeline (YOLO -> ResNet embeddings -> LSTM).")
+    parser.add_argument("--video", "-v", required=True, type=Path, help="Path to input video.")
+    parser.add_argument(
+        "--yolo-model",
+        default=Path("/Users/eden/projects/BED/basketball_detector/train_big_nba_ball_fast/weights/best.pt"),
+        type=Path,
+        help="Path to YOLO weights (.pt).",
+    )
+    parser.add_argument(
+        "--shot-model",
+        default=Path("/Users/eden/projects/BED/shot_detection_models/resnet_lstm_shot_new.pt"),
+        type=Path,
+        help="Path to shot detection ResNet+LSTM weights (.pt).",
+    )
+    parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "mps"], help="Device selection.")
+    parser.add_argument("--window", type=float, default=6.0, help="Window size in seconds.")
+    parser.add_argument("--stride", type=float, default=2.0, help="Stride in seconds.")
+    parser.add_argument("--conf", type=float, default=0.25, help="YOLO confidence threshold.")
+    parser.add_argument("--context", type=float, default=3.0, help="Context multiplier around ball box.")
+    parser.add_argument("--crop-size", type=int, default=112, help="Crop size for ResNet input.")
+    parser.add_argument("--shot-threshold", type=float, default=0.5, help="Shot probability threshold.")
+    parser.add_argument("--output-json", type=Path, default=None, help="Optional path to save window predictions.")
+    parser.add_argument("--output-video", type=Path, default=None, help="Optional path to save annotated video.")
+    parser.add_argument(
+        "--tracking-mode",
+        type=str,
+        default="kalman",
+        choices=["none", "kalman", "neural", "window"],
+        help="Post-detection tracking/filtering: none | kalman | neural | window (DP tracker)",
+    )
+    parser.add_argument(
+        "--tracking-window",
+        type=float,
+        default=3.0,
+        help="Window (seconds) for tracking smoother/gating context (default 3s).",
+    )
+    parser.add_argument(
+        "--tracking-interp-gap",
+        type=float,
+        default=0.1,
+        help="Max gap duration (seconds) to interpolate between accepted tracks (default 0.1).",
+    )
+    parser.add_argument(
+        "--tracking-similarity-threshold",
+        type=float,
+        default=0.65,
+        help="Cosine similarity threshold for the neural tracker cluster (default 0.65).",
+    )
+    parser.add_argument(
+        "--fill-no-detection-frames-with-last",
+        dest="fill_no_detection_frames_with_last",
+        action="store_true",
+        help="Pad frames that track no detections with the last successful box (default).",
+    )
+    parser.add_argument(
+        "--no-fill-no-detection-frames-with-last",
+        dest="fill_no_detection_frames_with_last",
+        action="store_false",
+        help="Skip injecting the last known box for frames that had no detection.",
+    )
+    parser.set_defaults(fill_no_detection_frames_with_last=True)
+    parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    logging.basicConfig(level=getattr(logging, args.log_level), format="%(asctime)s - %(levelname)s - %(message)s")
+
+    results = process_video(
+        video_path=args.video,
+        yolo_model_path=args.yolo_model,
+        shot_model_path=args.shot_model,
+        device_str=args.device,
+        window_sec=args.window,
+        stride_sec=args.stride,
+        conf_thres=args.conf,
+        context=args.context,
+        crop_size=args.crop_size,
+        shot_threshold=args.shot_threshold,
+        output_json=args.output_json,
+        output_video=args.output_video,
+        tracking_mode=args.tracking_mode,
+        tracking_window=args.tracking_window,
+        tracking_interp_gap=args.tracking_interp_gap,
+        tracking_similarity_threshold=args.tracking_similarity_threshold,
+        fill_no_detection_frames_with_last=args.fill_no_detection_frames_with_last,
+    )
+
+    for r in results:
+        label = "SHOT" if r["is_shot"] else "no_shot"
+        logging.info(
+            "Window %.2f-%.2fs | prob=%.3f | %s",
+            r["start_time"],
+            r["end_time"],
+            r["shot_prob"],
+            label,
+        )
+
+
+if __name__ == "__main__":
+    main()
+

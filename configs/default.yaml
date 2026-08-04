@@ -1,0 +1,3 @@
+# Global defaults for the bed package. Paths are resolved relative to the project
+# root if not absolute. Override with env vars or CLI flags as those are added.
+device: auto  # auto | cpu | cuda | mps

@@ -1,15 +1,47 @@
-# ignore datasets
+# OS / editor cruft
+.DS_Store
+__pycache__/
+*.pyc
+*.egg-info/
+
+# large binary weights (all trained/pretrained checkpoints)
+*.pt
+*.pth
+*.onnx
+*.engine
+
+# generated videos and detection artifacts anywhere in the repo
+*.mp4
+*.mov
+*.avi
+
+# datasets and raw video sources
 datasets/
-
-shot_detection_cache/
-shot_detection_models/
-
-basketball_tracking_linux/
-
-basketball_detector/
-
 videos/
 
+# training run outputs / model directories
 basketball_detector/
-
+basketball_tracking_linux/
+resnet_lstm_models/
+resnet_lstm_rim_models_test/
+resnet_lstm_rim_models_test2/
+slowfast_models/
+slowfast_models_32/
+slowfast_models_64/
+timesformers_models/
+shot_detection_models/
+shot_detection_cache/
+shot_detection_cache_basket/
+shot_detection_cache_basket_small/
+shot_detection_cache_shot_noshot_training/
+shot_detection_crop_cache/
 output/
+
+# vendored third-party code (large, fetched separately)
+SAMURAI/
+third_party/
+
+# new project layout: large/generated artifacts live here, never committed
+data/
+models/
+outputs/
