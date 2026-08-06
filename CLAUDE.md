@@ -1,0 +1,154 @@
+# CLAUDE.md
+
+Guidance for working in this repo. Read this before making changes.
+
+## Context: why this repo looks the way it does
+
+BED (Basketball Event Detector) was prototyped for several months with no cleanup:
+ball detection, tracking, shot classification, player/possession tracking, and
+court calibration all ended up with multiple competing, copy-pasted implementations
+across `bed_pipeline/`, `bed_pose_pipeline/`, `basketball_tracking_linux/`,
+`training_scripts/`, `top_view_pipeline/`, `kalicalib_tools/`, and `cut_detector/`,
+plus ~30 dead/crashed YOLO11 training runs and no installable package structure.
+
+We are rebuilding it as an installable package (`src/bed/`) one subsystem at a
+time, in order of maturity, porting the best/winning implementation of each
+subsystem and archiving (not silently deleting) the rest. The **original prototype
+directories are left in place and untouched** until a later phase explicitly ports
+from them — don't delete or "clean up" `bed_pipeline/`, `training_scripts/`, etc.
+without checking the phase plan below first.
+
+## Current status (phases)
+
+- **Phase 0 (done):** `.gitignore` rewritten to be pattern-based; ~30 dead/crashed
+  YOLO11 training run directories deleted (verified via `results.csv` first — none
+  ever beat the working YOLOv8n detectors); broken scripts deleted (dead
+  `ball_tracking` import); ~30 historical "copy"/superseded files moved to
+  `archive/` (see `archive/CLAUDE.md`).
+- **Phase 1 (done):** `src/bed/common/`, `src/bed/detection/`, `src/bed/tracking/`.
+  Ball detection (tiled YOLO) and three interchangeable tracking strategies, all
+  verified against real sample footage. `bed detect` / `bed track` CLI commands.
+- **Phase 2 (done):** `src/bed/shot_classification/`. Common `ShotClassifier`
+  interface; the ResNet-LSTM backend (the one actually deployed in the original
+  prototype) ported and verified end-to-end against real footage via
+  `bed classify-shots`. The other four architectures the prototype tried
+  (ViT-temporal, SlowFast, TimeSformer, trajectory-LSTM) are stubbed
+  (`NotImplementedError`) but not implemented — that's Phase 4.
+- **Phase 3 (not started):** `src/bed/possession/`. Player detection + possession
+  tracking. Planned order: `bbox_state_machine` (most stable, port first, from
+  `bed_pipeline/pipeline_players.py`) → `sam_refinement` (two backends: `sam1`
+  vanilla SAM used via `--segment-players` in the same file, and `sam2_samurai` from
+  `bed_pipeline/pipeline_players_samurai.py` + `samurai_player_tracker.py` — note
+  SAM2/SAMURAI's Apple Silicon/MPS support is unverified, see
+  `bed_pipeline/INSTALL_SAMURAI.md`) → `pose_based` last (from
+  `bed_pose_pipeline/pipeline_players.py`, which needs a **real refactor**, not a
+  straight port — its `main()` has ~150 lines duplicated across two branches).
+- **Phase 4 (not started):** `src/bed/training/` + `src/bed/data_prep/` completion.
+  Port the remaining four shot-classifier backends onto a shared training-loop
+  module (plain PyTorch, no Lightning — decided during planning). The
+  trajectory-LSTM backend has the best documented result in the whole repo
+  (val_acc 0.928) but its training dataset
+  (`datasets/shot_vs_noshot_clips/hoop_centric_features/`) doesn't currently exist
+  on disk and needs regenerating first.
+- **Phase 5 (not started):** `src/bed/calibration/`. Court/top-view homography.
+  Confirmed via repo-wide grep to be 100% disconnected from every other subsystem
+  today — keep it that way; it gets its own CLI, not a pipeline stage.
+
+The full original migration-mapping table (which specific old file becomes which
+new file, and every "delete outright" vs. "archive" decision) is not checked into
+this repo — it lived in a Claude Code plan during the session that did Phases 0-2.
+If you need it, check the transcript/plan history for that session, or re-derive it
+from `archive/`'s contents and this file's phase notes, which cover the important
+decisions.
+
+## Environment
+
+- System Python 3.9 (`/usr/bin/python3`), **no virtualenv** — packages are
+  installed with `pip3 install --user`. Don't introduce a venv unless asked; match
+  the existing convention.
+- Install the package: `pip3 install --user -e .`
+- The `bed` console script lands in `~/Library/Python/3.9/bin`, not on `PATH` by
+  default. Either add it, or invoke via `python3 -m bed.cli.__main__ ...`.
+- Torch resolves to MPS on this machine (Apple Silicon), not CUDA. Code that
+  assumes CUDA-only behavior (a lot of the original prototype does) needs an MPS
+  fallback — see `bed.common.config.resolve_device`.
+- `numpy` is 2.x in this environment; don't pin `numpy<2` in `pyproject.toml` (an
+  earlier attempt to match old prototype pins caused a dependency conflict with the
+  already-installed torch/ultralytics stack — resolved by dropping the upper bound).
+
+## Conventions established so far
+
+- **Pluggable-backend interfaces** wherever the original prototype had multiple
+  competing implementations with no clear winner: `bed.tracking.base.BallTracker`
+  (3 strategies), `bed.shot_classification.base.ShotClassifier` (5 architectures,
+  1 ported). `bed.possession.base.PossessionTracker` will follow the same pattern
+  in Phase 3. Selection happens through a `factory.select_strategy()` /
+  `registry.get()` function per module — the orchestrator never imports a concrete
+  backend directly.
+- **`configs/models_registry.yaml` is the single source of truth** for which
+  checkpoint is "the" one for each subsystem, replacing the original prototype's
+  tribal knowledge scattered across dozens of `args.yaml`/`results.csv` files.
+  Every new ported model gets an entry here (`status: production` /
+  `candidate` / `overfit_flagged` / `experimental`, plus documented metrics) even
+  before the model itself is physically moved into `models/`.
+- **Don't perpetuate dead config flags.** The original prototype had a `--context`
+  crop-size flag that was silently ignored everywhere it appeared. Rather than
+  wiring it up to do something new (which would change the crop distribution a
+  pretrained checkpoint was trained on, silently degrading it), `bed.data_prep.
+  embeddings.crop_ball_context` just doesn't expose that parameter — it documents
+  in its docstring exactly why. `bed.common.geometry.crop_square`, used for
+  contexts where there's no pretrained-checkpoint constraint, has a fully
+  functional `context` parameter.
+- **Faithful porting, with bugs fixed and called out explicitly.** When porting
+  ported code from the original prototype, preserve its exact numerical behavior
+  by default (many trained checkpoints depend on exact crop/preprocessing
+  distributions). If you find an actual bug while reading the original source
+  (two have been found and fixed so far — see git log for
+  `bd72601`: a strict `state_dict` load that crashed on the prototype's own default
+  checkpoint, and a classification path that ignored the model's configured
+  pooling mode), fix it in the port, verify the fix doesn't change output for the
+  currently-deployed checkpoint, and document the bug and the fix in the commit
+  message and a code comment. Don't silently "improve" things beyond that.
+- **New detection/tracking data uses JSONL** (`bed.common.detections.write_jsonl` /
+  `read_jsonl`), not the legacy `frame:class,x1,y1,x2,y2,conf;...` text-log format.
+  A compatibility reader (`read_legacy_text_log`, and the format-sniffing
+  `load_detections`) still parses the old format so existing cached `.txt`
+  detection files from the original prototype keep working as inputs.
+- **Large binaries never go in git.** `.gitignore` is pattern-based (`*.pt`,
+  `*.pth`, `*.mp4`, etc.) plus explicit directory ignores for `data/`, `models/`,
+  `outputs/`, `SAMURAI/`, `third_party/`, and every cache/model-run directory in
+  the original prototype. If you add a new directory that will hold trained
+  weights or generated video, add it to `.gitignore` in the same change.
+
+## Testing
+
+```bash
+python3 -m pytest tests/unit -v
+```
+
+Prefer true unit tests on synthetic fixtures (see `tests/unit/test_tracking.py` for
+the pattern: construct detections by hand, assert specific rejection/interpolation
+behavior). `tests/unit/test_registry.py` is the one exception that touches real
+files on disk (checks that registry-referenced weight paths exist) — keep that
+kind of check minimal and fast, not a full model-loading integration test, unless
+you're specifically verifying a newly-ported backend end-to-end (which is worth
+doing manually against real sample footage before committing, even if it doesn't
+become a permanent automated test — see how Phase 1/2 backends were verified
+against `bed_pipeline/43_cropped_annotated.mp4` during porting).
+
+## Mistakes made so far (don't repeat)
+
+- When batch-moving files with `mv` into a shared destination directory, **check
+  for filename collisions across sources first**. During the Phase 0 archive move,
+  two different files named `pipeline_slowfast.py` (from `bed_pipeline/` and
+  `bed_pose_pipeline/`) were moved into the same `archive/pipeline_slowfast_monolith/`
+  directory in separate `mv` commands — the second silently overwrote the first,
+  and the `bed_pipeline/` version was unrecoverable (never tracked in git, no local
+  Time Machine snapshots). Low-cost fix: `ls` the destination for name collisions
+  before moving, or move to distinctly-named destinations and rename after.
+- Before deleting anything that looks like a "dead" training run or duplicate file,
+  verify it first (check `results.csv`/`diff -q` against the file you think it
+  duplicates) rather than trusting a prior research pass's classification alone —
+  the exploration reports that informed this reorg were thorough but not
+  infallible, and re-verification during Phase 0 did catch things worth
+  double-checking.
