@@ -114,5 +114,82 @@ def classify_shots(
     typer.echo(f"Wrote {len(results)} window results to {output}")
 
 
+@app.command("track-possession")
+def track_possession(
+    video: Path = typer.Option(..., exists=True, help="Input video path"),
+    output: Path = typer.Option(..., help="Output possession-spans JSON path"),
+    strategy: str = typer.Option("bbox_state_machine", help="Possession strategy"),
+    tracking_strategy: str = typer.Option("offline_dp", help="Ball tracking strategy used to resolve the ball"),
+    possession_window: float = typer.Option(0.2, help="Seconds of continuous containment to gain possession"),
+    possession_lost_window: float = typer.Option(0.5, help="Seconds of the ball outside to lose possession"),
+    max_gap: int = typer.Option(15, help="Longest run of missing ball frames to fill (0 disables filling)"),
+    max_frames: Optional[int] = typer.Option(None, help="Limit frames processed (for quick testing)"),
+) -> None:
+    """Detect ball + players, resolve the ball trajectory, and track who has possession.
+
+    Ball continuity matters here: a raw detector misses most frames, and the
+    possession state machine needs N *consecutive* contained frames, so the ball is
+    tracked and short gaps are filled before possession logic runs (see
+    `bed.tracking.interpolation`).
+    """
+    from bed.detection.player import PlayerDetector
+    from bed.possession.factory import select_strategy as select_possession
+    from bed.tracking.interpolation import interpolate_gaps
+
+    ball_detector = BallDetector()
+    player_detector = PlayerDetector()
+
+    ball_by_frame: List[List[Detection]] = []
+    players_by_frame: List[List[Detection]] = []
+    with VideoReader(video) as reader:
+        fps = reader.fps
+        for idx, frame in enumerate(reader.frames()):
+            if max_frames is not None and idx >= max_frames:
+                break
+            ball_by_frame.append(ball_detector.detect(frame, frame_idx=idx))
+            players_by_frame.append(player_detector.detect_players(frame, frame_idx=idx))
+
+    resolved_ball = select_strategy(tracking_strategy).track(ball_by_frame)
+    if max_gap > 0:
+        resolved_ball = interpolate_gaps(resolved_ball, max_gap=max_gap)
+
+    tracker = select_possession(
+        strategy,
+        fps=fps,
+        possession_window=possession_window,
+        possession_lost_window=possession_lost_window,
+    )
+
+    spans: List[dict] = []
+    current: Optional[dict] = None
+    for idx, (ball, players) in enumerate(zip(resolved_ball, players_by_frame)):
+        possessor = tracker.update(ball, players)
+        if possessor is not None:
+            if current is None:
+                current = {"start_frame": idx, "end_frame": idx, "bbox": list(possessor.bbox)}
+            else:
+                current["end_frame"] = idx
+                current["bbox"] = list(possessor.bbox)
+        elif current is not None:
+            spans.append(current)
+            current = None
+    if current is not None:
+        spans.append(current)
+
+    for s in spans:
+        s["start_time"] = s["start_frame"] / fps
+        s["end_time"] = s["end_frame"] / fps
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with open(output, "w") as f:
+        json.dump(spans, f, indent=2)
+
+    ball_frames = sum(1 for d in resolved_ball if d is not None)
+    typer.echo(
+        f"Ball resolved in {ball_frames}/{len(resolved_ball)} frames; "
+        f"found {len(spans)} possession span(s) -> {output}"
+    )
+
+
 if __name__ == "__main__":
     app()
