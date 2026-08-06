@@ -53,15 +53,22 @@ def build_hoop_feature_dataset(
     limit: Optional[int] = None,
     frame_stride: int = 2,
     rim_probe_frames: int = 10,
+    tiled_ball_detection: bool = False,
     rim_detector_name: str = "rim_detector",
 ) -> Dict[str, int]:
     """Detect ball + rim per clip and write a feature .npz.
 
-    `frame_stride` subsamples frames before ball detection (the prototype used 2).
-    `rim_probe_frames` bounds how many frames get rim detection: the hoop doesn't
-    move within a clip, so probing a handful of frames and keeping the most
-    confident hit is equivalent to probing all of them and ~30x cheaper. Detection
-    dominates runtime here, so these two are the levers that matter.
+    Three levers on runtime, which detection completely dominates:
+
+    - `frame_stride` subsamples frames before ball detection (the prototype used 2).
+    - `rim_probe_frames` bounds rim detection: the hoop doesn't move within a clip,
+      so probing a handful of frames and keeping the most confident hit is
+      equivalent to probing every frame and far cheaper.
+    - `tiled_ball_detection` defaults to **off** here, unlike `BallDetector`'s own
+      default. Tiling exists because a ball is tiny in a full broadcast frame, but
+      these training clips are already cropped tight, so a single whole-frame pass
+      finds the ball about as often at roughly 6x the speed. Turn it on for
+      full-resolution source footage.
     """
     import cv2
 
@@ -69,15 +76,15 @@ def build_hoop_feature_dataset(
     from bed.detection.ball import BallDetector
     from bed.detection.yolo_backend import TiledYoloDetector
 
-    ball_detector = BallDetector()
+    ball_detector = BallDetector(tiled=tiled_ball_detection)
 
     registry = ModelRegistry()
     try:
         rim_entry = registry.get("detection", rim_detector_name)
         # Untiled: the rim is a large, high-contrast object that a single
         # whole-frame pass finds reliably, unlike the ball (which is why the ball
-        # detector tiles). Tiling here multiplied cost ~6x for no benefit.
-        rim_detector = TiledYoloDetector(weights=str(rim_entry.path), tile_size=4096)
+        # detector tiles by default). Tiling here multiplied cost ~6x for no benefit.
+        rim_detector = TiledYoloDetector(weights=str(rim_entry.path), tiled=False)
         rim_class_ids = _resolve_rim_class_ids(rim_detector)
     except KeyError as exc:
         raise KeyError(

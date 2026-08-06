@@ -69,6 +69,7 @@ class TiledYoloDetector:
         overlap: int = 100,
         conf_threshold: float = 0.25,
         nms_threshold: float = 0.5,
+        tiled: bool = True,
     ):
         from ultralytics import YOLO
 
@@ -82,6 +83,7 @@ class TiledYoloDetector:
         self.overlap = overlap
         self.conf_threshold = conf_threshold
         self.nms_threshold = nms_threshold
+        self.tiled = tiled
 
     def _predict_tile(self, tile: np.ndarray, offset_x: int, offset_y: int, frame_idx: int) -> List[Detection]:
         results = self.model(tile, conf=self.conf_threshold, verbose=False)[0]
@@ -106,6 +108,16 @@ class TiledYoloDetector:
 
     def detect(self, frame: np.ndarray, frame_idx: int = 0) -> List[Detection]:
         frame_h, frame_w = frame.shape[:2]
+
+        if not self.tiled:
+            # Single whole-frame pass. Ultralytics letterboxes internally, so no
+            # manual padding is needed -- and padding a 1280x720 frame up to a large
+            # tile_size to force this branch would be far slower than tiling, not
+            # faster. Appropriate when the target object is large relative to the
+            # frame (a rim, or a ball in an already-cropped training clip).
+            return non_max_suppression(
+                self._predict_tile(frame, 0, 0, frame_idx), self.nms_threshold
+            )
 
         if frame_w <= self.tile_size and frame_h <= self.tile_size:
             padded = np.zeros((self.tile_size, self.tile_size, 3), dtype=np.uint8)

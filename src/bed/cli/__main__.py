@@ -260,6 +260,10 @@ def build_dataset(
     negative_dir: str = typer.Option("no_shot", help="Subdirectory holding negative-class clips"),
     target_frames: int = typer.Option(150),
     limit: Optional[int] = typer.Option(None, help="Process at most N clips per class (for a quick trial run)"),
+    frame_stride: int = typer.Option(2, help="Detect on every Nth frame"),
+    tiled_ball_detection: bool = typer.Option(
+        False, help="Tile frames for ball detection (~6x slower; only needed for full-resolution footage)"
+    ),
 ) -> None:
     """Build a training dataset from raw clips.
 
@@ -283,6 +287,8 @@ def build_dataset(
         class_dirs=[(negative_dir, 0), (positive_dir, 1)],
         target_frames=target_frames,
         limit=limit,
+        frame_stride=frame_stride,
+        tiled_ball_detection=tiled_ball_detection,
     )
     typer.echo(
         f"wrote {stats['written']} clips ({stats['skipped']} skipped) -> {output}"
