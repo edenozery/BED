@@ -69,6 +69,56 @@ def infer_group_id(path: Path, mode: str = "auto", regex: Optional[str] = None) 
     return s or stem
 
 
+def group_by_id_proximity(paths: Sequence[Path], max_gap: int = 5) -> List[str]:
+    """Group clips by numeric-ID proximity, namespaced by their parent directory.
+
+    The shot/no-shot clip set is full of near-duplicates: 82% of adjacent clip IDs
+    are within 5 of each other (1, 5, 7, 14, 15, 18, 20, 21, 22, ...), i.e.
+    overlapping windows cut from the same play. `infer_group_id` cannot see this --
+    filenames like `10034_cropped` carry no play identifier, so every clip becomes
+    its own group and a "grouped" split silently degenerates to a random one. That
+    is how the prototype's val accuracies got inflated.
+
+    This does single-linkage clustering along the ID axis: sort the IDs within a
+    directory and start a new group wherever the gap exceeds `max_gap`.
+
+    Namespacing by parent directory matters -- 72 IDs appear in *both* the shot and
+    no_shot directories, so the ID spaces are per-class and a bare ID is ambiguous.
+    That also means this cannot catch a shot clip and a no_shot clip that happen to
+    be temporally adjacent in the source footage; it catches same-play duplicates,
+    which share a label and therefore a directory.
+
+    Returns a group id per input path, in the input order.
+    """
+    leading_digits = re.compile(r"^(\d+)")
+
+    by_directory: Dict[str, List[Tuple[int, int]]] = {}
+    ungrouped: Dict[int, str] = {}
+    for position, path in enumerate(paths):
+        match = leading_digits.match(Path(path).stem)
+        if match is None:
+            # no numeric id to cluster on -- fall back to a unique group so the clip
+            # is never silently merged with an unrelated one
+            ungrouped[position] = f"{Path(path).parent.name}:{Path(path).stem}"
+            continue
+        by_directory.setdefault(Path(path).parent.name, []).append((int(match.group(1)), position))
+
+    groups: List[Optional[str]] = [None] * len(paths)
+    for directory, entries in by_directory.items():
+        entries.sort()
+        group_index = 0
+        previous_id = None
+        for clip_id, position in entries:
+            if previous_id is not None and clip_id - previous_id > max_gap:
+                group_index += 1
+            groups[position] = f"{directory}:{group_index}"
+            previous_id = clip_id
+
+    for position, name in ungrouped.items():
+        groups[position] = name
+    return [g for g in groups if g is not None]
+
+
 def group_shuffle_split(
     items: Sequence[Any],
     groups: Sequence[str],

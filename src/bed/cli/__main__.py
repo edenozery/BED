@@ -253,9 +253,9 @@ def train(
 
 @app.command("build-dataset")
 def build_dataset(
-    kind: str = typer.Argument(..., help="hoop-features"),
+    kind: str = typer.Argument(..., help="shot-embeddings | hoop-features"),
     clips_root: Path = typer.Option(..., exists=True, help="Root containing per-class clip subdirectories"),
-    output: Path = typer.Option(..., help="Output .npz path"),
+    output: Path = typer.Option(..., help="Output path (.npz for hoop-features, dir for shot-embeddings)"),
     positive_dir: str = typer.Option("shot", help="Subdirectory holding positive-class clips"),
     negative_dir: str = typer.Option("no_shot", help="Subdirectory holding negative-class clips"),
     target_frames: int = typer.Option(150),
@@ -276,8 +276,29 @@ def build_dataset(
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
 
-    if kind.replace("_", "-") != "hoop-features":
-        raise typer.BadParameter(f"Unknown dataset kind '{kind}'. Choices: hoop-features")
+    kind = kind.replace("_", "-")
+
+    if kind == "shot-embeddings":
+        from bed.data_prep.build_embeddings import build_embedding_cache
+
+        stats = build_embedding_cache(
+            clips_root=clips_root,
+            cache_dir=output,
+            class_dirs=[(negative_dir, 0), (positive_dir, 1)],
+            target_frames=target_frames,
+            frame_stride=frame_stride,
+            limit=limit,
+        )
+        typer.echo(
+            f"cached {stats['written']} clips "
+            f"({stats['skipped']} already present, {stats['failed']} failed) -> {output}"
+        )
+        return
+
+    if kind != "hoop-features":
+        raise typer.BadParameter(
+            f"Unknown dataset kind '{kind}'. Choices: shot-embeddings | hoop-features"
+        )
 
     from bed.data_prep.build_hoop_features import build_hoop_feature_dataset
 
@@ -293,6 +314,48 @@ def build_dataset(
     typer.echo(
         f"wrote {stats['written']} clips ({stats['skipped']} skipped) -> {output}"
     )
+
+
+@app.command("tune")
+def tune(
+    cache_dir: Path = typer.Option(..., exists=True, help="Cached embeddings directory"),
+    output_dir: Path = typer.Option(..., help="Where to write trial results"),
+    trials: int = typer.Option(30, help="Number of random-search trials"),
+    epochs: int = typer.Option(30, help="Epochs per trial"),
+    val_split: float = typer.Option(0.2),
+    group_max_gap: int = typer.Option(5, help="Clip-ID gap that separates two plays"),
+    seed: int = typer.Option(42),
+) -> None:
+    """Random-search hyperparameters for the ResNet-LSTM shot classifier.
+
+    Requires an embedding cache from `bed build-dataset shot-embeddings`; every trial
+    trains the LSTM head only, so a trial takes seconds rather than hours.
+    """
+    import logging
+
+    from bed.training.common import TrainingConfig
+    from bed.training.hpo import random_search, summarize
+    from bed.training.train_resnet_lstm import train_resnet_lstm
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+
+    def run_trial(trial_dir, hidden_dim, num_layers, dropout, pooling, lr, weight_decay, batch_size, label_smoothing):
+        return train_resnet_lstm(
+            cache_dir,
+            trial_dir,
+            config=TrainingConfig(
+                epochs=epochs, batch_size=batch_size, lr=lr, weight_decay=weight_decay,
+                label_smoothing=label_smoothing, val_split=val_split, seed=seed,
+                early_stopping_patience=8,
+            ),
+            hidden_dim=hidden_dim, num_layers=num_layers, dropout=dropout, pooling=pooling,
+            group_max_gap=group_max_gap, verbose=False,
+        )
+
+    results = random_search(run_trial, num_trials=trials, seed=seed, output_dir=output_dir)
+    typer.echo("\n" + summarize(results))
+    best = results[0]
+    typer.echo(f"\nbest val_acc {best['best_val_acc']:.4f} -> {output_dir}/results.json")
 
 
 @app.command("calibrate")

@@ -31,6 +31,44 @@ from bed.data_prep.embeddings import crop_ball_context, preprocess_crop, sample_
 from bed.shot_classification.base import ShotResult
 
 
+def pool_lstm_output(h: torch.Tensor, pooling: str) -> torch.Tensor:
+    """Collapse (B, T, D) LSTM output to (B, D) using the named pooling mode."""
+    if pooling == "last":
+        return h[:, -1, :]
+    if pooling == "mean":
+        return h.mean(dim=1)
+    if pooling == "max":
+        return h.max(dim=1).values
+    if pooling == "attn":
+        q = h[:, -1, :]
+        d = h.shape[-1]
+        scores = torch.einsum("btd,bd->bt", h, q) / math.sqrt(max(d, 1))
+        return torch.einsum("btd,bt->bd", h, torch.softmax(scores, dim=1))
+    raise ValueError(f"Unknown pooling '{pooling}'. Choose from last|mean|max|attn|mil.")
+
+
+def classify_lstm_output(
+    lstm_out: torch.Tensor,
+    pooling: str,
+    classifier: nn.Module,
+    time_classifier: nn.Module,
+) -> torch.Tensor:
+    """Turn (B, T, 2*hidden) LSTM output into (B, num_classes) logits.
+
+    A free function rather than a method so the embedding-only training model
+    (`bed.training.train_resnet_lstm.LSTMOverEmbeddings`) can share this exact logic
+    without holding a reference to a full `ShotDetectorResNetLSTM` -- doing that
+    would register the frozen ResNet as a submodule and bloat every saved checkpoint
+    with a duplicate copy of it.
+    """
+    if pooling == "mil":
+        probs_t = torch.softmax(time_classifier(lstm_out), dim=-1)
+        p1 = probs_t[..., 1].max(dim=1).values
+        probs = torch.stack([1.0 - p1, p1], dim=-1).clamp(min=1e-8, max=1.0)
+        return torch.log(probs)
+    return classifier(pool_lstm_output(lstm_out, pooling))
+
+
 class ShotDetectorResNetLSTM(nn.Module):
     """ResNet-18 + bidirectional LSTM shot detector with selectable pooling."""
 
@@ -67,31 +105,10 @@ class ShotDetectorResNetLSTM(nn.Module):
         self.time_classifier = nn.Linear(2 * hidden_dim, num_classes)  # per-timestep logits, for MIL pooling
 
     def _pool(self, h: torch.Tensor) -> torch.Tensor:
-        if self.pooling == "last":
-            return h[:, -1, :]
-        if self.pooling == "mean":
-            return h.mean(dim=1)
-        if self.pooling == "max":
-            return h.max(dim=1).values
-        if self.pooling == "attn":
-            q = h[:, -1, :]
-            d = h.shape[-1]
-            scores = torch.einsum("btd,bd->bt", h, q) / math.sqrt(max(d, 1))
-            w = torch.softmax(scores, dim=1)
-            return torch.einsum("btd,bt->bd", h, w)
-        raise ValueError(f"Unknown pooling '{self.pooling}'. Choose from last|mean|max|attn|mil.")
+        return pool_lstm_output(h, self.pooling)
 
     def _classify_lstm_out(self, lstm_out: torch.Tensor) -> torch.Tensor:
-        """Shared by `forward()` and embedding-only inference: turn (B,T,2*hidden)
-        LSTM output into (B,num_classes) logits, respecting `self.pooling`."""
-        if self.pooling == "mil":
-            logits_t = self.time_classifier(lstm_out)
-            probs_t = torch.softmax(logits_t, dim=-1)
-            p1 = probs_t[..., 1].max(dim=1).values
-            p0 = 1.0 - p1
-            probs = torch.stack([p0, p1], dim=-1).clamp(min=1e-8, max=1.0)
-            return torch.log(probs)
-        return self.classifier(self._pool(lstm_out))
+        return classify_lstm_output(lstm_out, self.pooling, self.classifier, self.time_classifier)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: (B, T, 3, H, W) -> logits: (B, num_classes)."""
