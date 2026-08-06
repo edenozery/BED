@@ -34,15 +34,22 @@ without checking the phase plan below first.
   `bed classify-shots`. The other four architectures the prototype tried
   (ViT-temporal, SlowFast, TimeSformer, trajectory-LSTM) are stubbed
   (`NotImplementedError`) but not implemented — that's Phase 4.
-- **Phase 3 (not started):** `src/bed/possession/`. Player detection + possession
-  tracking. Planned order: `bbox_state_machine` (most stable, port first, from
-  `bed_pipeline/pipeline_players.py`) → `sam_refinement` (two backends: `sam1`
-  vanilla SAM used via `--segment-players` in the same file, and `sam2_samurai` from
-  `bed_pipeline/pipeline_players_samurai.py` + `samurai_player_tracker.py` — note
-  SAM2/SAMURAI's Apple Silicon/MPS support is unverified, see
-  `bed_pipeline/INSTALL_SAMURAI.md`) → `pose_based` last (from
-  `bed_pose_pipeline/pipeline_players.py`, which needs a **real refactor**, not a
-  straight port — its `main()` has ~150 lines duplicated across two branches).
+- **Phase 3 (in progress):** `src/bed/possession/`.
+  - **3a (done):** `bbox_state_machine` ported from `bed_pipeline/pipeline_players.py`
+    (where it was duplicated inline across two `main()` branches), plus
+    `bed.tracking.interpolation` — verifying against real footage showed the state
+    machine needs N *consecutive* contained frames but the detector resolves the
+    ball in only ~20% of frames, so POSSESSOR was unreachable without gap-filling.
+  - **3b (done):** `sam_refinement` with both backends, `samurai_backend`, `spans`.
+    **SAM2/SAMURAI is verified working on MPS** (0.39 s/frame) — this contradicts
+    `bed_pipeline/INSTALL_SAMURAI.md`; see `docs/samurai_setup.md` for the real
+    setup, measurements, and the two quirks (sys.path import to bypass SAM2's
+    `python_requires>=3.10`; unbuilt optional C++ extension).
+  - **3c (not started):** `pose_based`, from `bed_pose_pipeline/pipeline_players.py`,
+    which needs a **real refactor**, not a straight port — its `main()` has ~150
+    lines duplicated across two branches. It switches the possession trigger from
+    bbox containment to hand-keypoint-near-ball distance (YOLOv8-pose) and runs
+    SAMURAI continuously in rolling segments.
 - **Phase 4 (not started):** `src/bed/training/` + `src/bed/data_prep/` completion.
   Port the remaining four shot-classifier backends onto a shared training-loop
   module (plain PyTorch, no Lightning — decided during planning). The

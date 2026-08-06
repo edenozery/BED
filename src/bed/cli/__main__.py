@@ -123,6 +123,9 @@ def track_possession(
     possession_window: float = typer.Option(0.2, help="Seconds of continuous containment to gain possession"),
     possession_lost_window: float = typer.Option(0.5, help="Seconds of the ball outside to lose possession"),
     max_gap: int = typer.Option(15, help="Longest run of missing ball frames to fill (0 disables filling)"),
+    refine: Optional[str] = typer.Option(
+        None, help="Refine possessor boxes with SAM masks: sam2_samurai (recommended) | sam1"
+    ),
     max_frames: Optional[int] = typer.Option(None, help="Limit frames processed (for quick testing)"),
 ) -> None:
     """Detect ball + players, resolve the ball trajectory, and track who has possession.
@@ -134,6 +137,7 @@ def track_possession(
     """
     from bed.detection.player import PlayerDetector
     from bed.possession.factory import select_strategy as select_possession
+    from bed.possession.spans import spans_from_possessors
     from bed.tracking.interpolation import interpolate_gaps
 
     ball_detector = BallDetector()
@@ -160,29 +164,20 @@ def track_possession(
         possession_lost_window=possession_lost_window,
     )
 
-    spans: List[dict] = []
-    current: Optional[dict] = None
-    for idx, (ball, players) in enumerate(zip(resolved_ball, players_by_frame)):
-        possessor = tracker.update(ball, players)
-        if possessor is not None:
-            if current is None:
-                current = {"start_frame": idx, "end_frame": idx, "bbox": list(possessor.bbox)}
-            else:
-                current["end_frame"] = idx
-                current["bbox"] = list(possessor.bbox)
-        elif current is not None:
-            spans.append(current)
-            current = None
-    if current is not None:
-        spans.append(current)
+    possessors = [
+        tracker.update(ball, players) for ball, players in zip(resolved_ball, players_by_frame)
+    ]
+    spans = spans_from_possessors(possessors)
 
-    for s in spans:
-        s["start_time"] = s["start_frame"] / fps
-        s["end_time"] = s["end_frame"] / fps
+    if refine and spans:
+        from bed.possession.sam_refinement import refine_spans
+
+        typer.echo(f"Refining {len(spans)} span(s) with '{refine}'...")
+        refine_spans(str(video), spans, backend=refine)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with open(output, "w") as f:
-        json.dump(spans, f, indent=2)
+        json.dump([s.to_dict(fps=fps) for s in spans], f, indent=2)
 
     ball_frames = sum(1 for d in resolved_ball if d is not None)
     typer.echo(

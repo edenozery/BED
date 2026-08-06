@@ -48,12 +48,24 @@ bed track --detections detections.jsonl --output tracked.jsonl --strategy window
 
 # Full pipeline: detect -> track -> classify sliding windows as shot / no-shot
 bed classify-shots --video path/to/game.mp4 --output shots.json
+
+# Who has the ball: detect ball+players -> track -> fill gaps -> possession spans
+bed track-possession --video path/to/game.mp4 --output possession.json
+
+# ...optionally refining possessor boxes with segmentation masks
+bed track-possession --video path/to/game.mp4 --output possession.json \
+    --refine sam2_samurai
 ```
 
 `--strategy` for `bed track` is one of `bytetrack` (cheap/online, no lookahead),
 `offline_dp` (full-video Viterbi smoothing, resets at scene cuts), or `windowed_dp`
 (embedding-similarity based; this is what `classify-shots` uses internally, and what
 the original prototype's production pipeline used).
+
+`--refine` for `bed track-possession` tightens each possessor box using segmentation
+masks: `sam2_samurai` (recommended — ~0.39 s/frame, temporally coherent) or `sam1`
+(~2.86 s/frame, per-frame). Both need extra dependencies and are optional; see
+`docs/samurai_setup.md`.
 
 Run `bed <command> --help` for the full flag list on any command.
 

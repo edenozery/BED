@@ -79,11 +79,30 @@ possession:
     latest: v1
     v1:
       path: bed_pipeline/sam_vit_h_4b8939.pth
-      status: fallback_for_mps
-      notes: "Vanilla SAM (not SAM2/SAMURAI) -- better historical Apple Silicon/MPS support. Phase 3b target."
+      arch: sam_vit_h
+      status: candidate
+      metrics: {sec_per_frame_mps: 2.86}
+      notes: >
+        Vanilla SAM, ported as the "sam1" backend of bed.possession.sam_refinement.
+        Verified working on MPS, but single-frame only (needs a box prompt every
+        frame) and ~7x slower than sam2_samurai, with visibly jitterier boxes.
+        A 375MB vit_b checkpoint also exists at bed_pipeline/sam_vit_b_01ec64.pth
+        if the 2.5GB vit_h is too heavy; model type is inferred from the filename.
   samurai_sam2:
     latest: v1
     v1:
-      path: null
-      status: experimental
-      notes: "MPS support unverified -- see bed_pipeline/INSTALL_SAMURAI.md. Phase 3b target."
+      path: SAMURAI/sam2/checkpoints/sam2.1_hiera_tiny.pt
+      arch: sam2.1_hiera_tiny
+      status: production
+      metrics: {sec_per_frame_mps: 0.39}
+      notes: >
+        SAM2 + SAMURAI motion-aware memory, the "sam2_samurai" backend and the
+        recommended default. VERIFIED WORKING ON APPLE SILICON / MPS during the
+        Phase 3 port, contradicting bed_pipeline/INSTALL_SAMURAI.md's assumption
+        that it needs CUDA. Seeded once per possession span and propagated, so it
+        is both faster and temporally coherent vs. sam1. Larger checkpoints
+        (small / base_plus / large) are present in the same directory; the config
+        is inferred from the checkpoint filename.
+        Requires hydra-core, iopath, eva-decord (the `samurai` extra) and is
+        imported via sys.path because SAM2's setup.py declares python>=3.10 while
+        this machine runs 3.9 (it imports and runs fine regardless).
