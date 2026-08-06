@@ -20,7 +20,18 @@ def test_unknown_entry_raises_keyerror():
         ModelRegistry().get("detection", "does_not_exist")
 
 
-def test_shot_classification_entries_document_pending_migration_status():
+def test_trajectory_lstm_metrics_are_flagged_untrustworthy():
+    """Its 0.928 came from an ungrouped split over a clip set full of overlapping
+    windows from the same plays, so it is very likely inflated by leakage. The
+    number stays recorded for history, but must not read as a trustworthy result."""
     entry = ModelRegistry().get("shot_classification", "trajectory_lstm")
-    assert entry.status == "candidate"
-    assert entry.metrics["val_acc"] == pytest.approx(0.928)
+
+    assert entry.metrics["val_acc"] == pytest.approx(0.928)  # still recorded
+    assert entry.status == "unverified"
+    assert entry.data["metrics_trustworthy"] is False
+
+
+def test_production_shot_classifier_is_the_one_actually_wired_in():
+    entry = ModelRegistry().get("shot_classification", "resnet_lstm")
+    assert entry.status == "production"
+    assert entry.path is not None

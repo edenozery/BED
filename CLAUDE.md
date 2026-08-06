@@ -69,11 +69,24 @@ without checking the phase plan below first.
     1136/284 train/val split on the real 1420-clip dataset; a real training epoch
     runs end to end on real clips; a trained checkpoint round-trips into the
     inference backend with zero key mismatches.
-  - **Not done:** actually training any backend to convergence, and regenerating
-    the *full* trajectory-LSTM dataset. The builder is verified working on a
-    12-clip trial (raw clips → detection → features → training → checkpoint, all
-    via the CLI), measured at **6.75 s/clip**, so the full 3441-clip shot/no_shot
-    set is roughly a **6.5-hour** run. Nothing else is blocked on it.
+  - **Not done, deliberately:** no backend has been trained to convergence. Every
+    accuracy in `configs/models_registry.yaml` is still the prototype's, not
+    reproduced here.
+  - **Important finding — the "best model in the repo" is probably not real.**
+    The trajectory-LSTM's much-cited val_acc 0.928 came from a plain
+    `np.random.shuffle` split stratified only by class, with no grouping, over a
+    clip set where 82% of adjacent clip IDs are within 5 of each other (i.e.
+    overlapping windows from the same plays). Same play in train and val, smooth
+    low-dimensional features, trivially memorizable → almost certainly inflated.
+    All the shot/no-shot numbers share this flaw, so their *ranking* may survive
+    even if the absolute values don't. Full reasoning is recorded in the registry
+    entry. Decision taken: keep the already-wired ResNet-LSTM rather than chase
+    that number; an honest grouped-split retrain is the experiment worth running
+    if this is revisited, and it would need clip-ID-proximity grouping added
+    (`infer_group_id` does not group these filenames).
+  - The dataset builder itself is verified end to end on a 12-clip trial (raw
+    clips → detection → features → training → checkpoint, via the CLI) at
+    **6.75 s/clip**, so a full 3441-clip rebuild is roughly **6.5 hours**.
   - Two bugs fixed in the port, both documented in code: the prototype's
     `GroupShuffleSplit(random_state=None)` + unseeded fallback made every run's
     split different (so its reported accuracies were never comparable), and my own
