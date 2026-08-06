@@ -118,7 +118,9 @@ def classify_shots(
 def track_possession(
     video: Path = typer.Option(..., exists=True, help="Input video path"),
     output: Path = typer.Option(..., help="Output possession-spans JSON path"),
-    strategy: str = typer.Option("bbox_state_machine", help="Possession strategy"),
+    strategy: str = typer.Option(
+        "bbox_state_machine", help="Possession strategy: bbox_state_machine | pose_based"
+    ),
     tracking_strategy: str = typer.Option("offline_dp", help="Ball tracking strategy used to resolve the ball"),
     possession_window: float = typer.Option(0.2, help="Seconds of continuous containment to gain possession"),
     possession_lost_window: float = typer.Option(0.5, help="Seconds of the ball outside to lose possession"),
@@ -143,15 +145,33 @@ def track_possession(
     ball_detector = BallDetector()
     player_detector = PlayerDetector()
 
+    # pose_based needs per-frame keypoints; the bbox strategy doesn't, and posing
+    # every player every frame is expensive, so only load the model when needed.
+    pose_detector = None
+    if strategy == "pose_based":
+        from bed.detection.pose import PoseDetector
+
+        pose_detector = PoseDetector()
+
     ball_by_frame: List[List[Detection]] = []
     players_by_frame: List[List[Detection]] = []
+    pose_by_frame: List[list] = []
     with VideoReader(video) as reader:
         fps = reader.fps
         for idx, frame in enumerate(reader.frames()):
             if max_frames is not None and idx >= max_frames:
                 break
-            ball_by_frame.append(ball_detector.detect(frame, frame_idx=idx))
-            players_by_frame.append(player_detector.detect_players(frame, frame_idx=idx))
+            balls = ball_detector.detect(frame, frame_idx=idx)
+            players = player_detector.detect_players(frame, frame_idx=idx)
+            ball_by_frame.append(balls)
+            players_by_frame.append(players)
+            if pose_detector is not None:
+                nearest_ball = max(balls, key=lambda d: d.conf) if balls else None
+                pose_by_frame.append(
+                    pose_detector.detect_for_players(frame, players, near=nearest_ball)
+                )
+            else:
+                pose_by_frame.append([])
 
     resolved_ball = select_strategy(tracking_strategy).track(ball_by_frame)
     if max_gap > 0:
@@ -165,7 +185,8 @@ def track_possession(
     )
 
     possessors = [
-        tracker.update(ball, players) for ball, players in zip(resolved_ball, players_by_frame)
+        tracker.update(ball, players, pose_results=poses)
+        for ball, players, poses in zip(resolved_ball, players_by_frame, pose_by_frame)
     ]
     spans = spans_from_possessors(possessors)
 

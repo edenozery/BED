@@ -1,15 +1,20 @@
 """Select a possession-tracking strategy by name.
 
-Only `bbox_state_machine` is ported so far (Phase 3a). `sam_refinement` (Phase 3b)
-and `pose_based` (Phase 3c) will be added here as they land.
+`bbox_state_machine` decides possession from the ball's center falling inside a
+player's box; `pose_based` decides it from wrist proximity, which is a closer proxy
+for actually holding the ball but needs a pose model and per-frame keypoints.
+Mask refinement of the resulting spans is a separate pass -- see
+`bed.possession.sam_refinement`.
 """
 from __future__ import annotations
 
 from bed.possession.base import PossessionTracker
 from bed.possession.bbox_state_machine import PossessionStateMachine
+from bed.possession.pose_based import PoseBasedPossession
 
 _STRATEGIES = {
     "bbox_state_machine": PossessionStateMachine,
+    "pose_based": PoseBasedPossession,
 }
 
 

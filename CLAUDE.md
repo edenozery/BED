@@ -45,11 +45,18 @@ without checking the phase plan below first.
     `bed_pipeline/INSTALL_SAMURAI.md`; see `docs/samurai_setup.md` for the real
     setup, measurements, and the two quirks (sys.path import to bypass SAM2's
     `python_requires>=3.10`; unbuilt optional C++ extension).
-  - **3c (not started):** `pose_based`, from `bed_pose_pipeline/pipeline_players.py`,
-    which needs a **real refactor**, not a straight port — its `main()` has ~150
-    lines duplicated across two branches. It switches the possession trigger from
-    bbox containment to hand-keypoint-near-ball distance (YOLOv8-pose) and runs
-    SAMURAI continuously in rolling segments.
+  - **3c (done):** `pose_based` + `detection/pose.py`. Refactored, not straight-ported:
+    the NONE/CANDIDATE/POSSESSOR skeleton now lives once in
+    `possession/state_machine.py` and both strategies supply only their predicates,
+    removing the duplication the prototype had **four** times over (twice per file
+    in `pipeline_players.py` and `bed_pose_pipeline/pipeline_players.py`). Two
+    deliberate deviations, documented in the module docstring: SAMURAI is no longer
+    driven from inside the state machine (mask work is the separate span-refinement
+    pass), and gaining vs. keeping possession keep the original's asymmetric
+    predicates (wrist proximity to promote, center distance to retain).
+    Verified end to end on real footage. Note the pose trigger is *stricter* than
+    bbox containment, so on sparse footage it can report no possession where the
+    bbox strategy does — check the resolved-ball count first, not the pose model.
 - **Phase 4 (not started):** `src/bed/training/` + `src/bed/data_prep/` completion.
   Port the remaining four shot-classifier backends onto a shared training-loop
   module (plain PyTorch, no Lightning — decided during planning). The
