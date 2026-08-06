@@ -295,5 +295,64 @@ def build_dataset(
     )
 
 
+@app.command("calibrate")
+def calibrate(
+    video: Path = typer.Option(..., exists=True, help="Input video path"),
+    output: Path = typer.Option(..., help="Output homography matrix (.txt)"),
+    frame: int = typer.Option(0, help="Frame index to calibrate on"),
+    overlay: Optional[Path] = typer.Option(None, help="Also write a court-overlay image here"),
+    min_confidence: float = typer.Option(0.5, help="Minimum keypoint heatmap confidence"),
+    ransac_threshold: float = typer.Option(20.0, help="RANSAC inlier threshold in pixels"),
+) -> None:
+    """Estimate the court-to-image homography for a frame using KaliCalib.
+
+    Standalone by design -- calibration is not a stage of the video pipeline, it
+    produces an artifact other tools may consume.
+    """
+    import logging
+
+    import cv2
+    import numpy as np
+
+    from bed.calibration.calibrator import KaliCalibCalibrator
+    from bed.calibration.court import COURT_LENGTH_CM, COURT_WIDTH_CM
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+    with VideoReader(video) as reader:
+        image = None
+        for idx, current in enumerate(reader.frames()):
+            if idx == frame:
+                image = current
+                break
+    if image is None:
+        raise typer.BadParameter(f"video has no frame {frame}")
+
+    homography = KaliCalibCalibrator(
+        min_keypoint_confidence=min_confidence, ransac_threshold_px=ransac_threshold
+    ).calibrate(image)
+
+    if homography is None:
+        typer.echo("Calibration failed: the court could not be located confidently in this frame.")
+        raise typer.Exit(code=1)
+
+    homography.save(output)
+    typer.echo(
+        f"homography fitted from {homography.num_inliers}/{homography.num_points_used} keypoints "
+        f"({homography.inlier_ratio:.0%} inliers, {homography.reprojection_error_px:.1f}px mean error) -> {output}"
+    )
+
+    if overlay is not None:
+        vis = image.copy()
+        corners = [[0, 0], [COURT_LENGTH_CM, 0], [COURT_LENGTH_CM, COURT_WIDTH_CM], [0, COURT_WIDTH_CM], [0, 0]]
+        for start, end in zip(corners, corners[1:]):
+            projected = homography.court_to_image(np.array([start, end]))
+            if np.isfinite(projected).all():
+                cv2.line(vis, tuple(np.int32(projected[0])), tuple(np.int32(projected[1])), (0, 255, 0), 3)
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(overlay), vis)
+        typer.echo(f"overlay -> {overlay}")
+
+
 if __name__ == "__main__":
     app()

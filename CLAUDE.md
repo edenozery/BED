@@ -98,9 +98,29 @@ without checking the phase plan below first.
     `infer_group_id` is a no-op on the rim-centric dataset (every clip infers its
     own group), so the "group-aware" split degenerates to a random one there;
     that's also what the prototype did, hence the matching split sizes.
-- **Phase 5 (not started):** `src/bed/calibration/`. Court/top-view homography.
-  Confirmed via repo-wide grep to be 100% disconnected from every other subsystem
-  today — keep it that way; it gets its own CLI, not a pipeline stage.
+- **Phase 5 (done):** `src/bed/calibration/`. Court-to-image homography via the
+  KaliCalib keypoint network, with its own `bed calibrate` CLI. Still deliberately
+  disconnected from the video pipeline — a homography is an artifact other stages
+  *may* consume, not a stage they depend on.
+  - **The prototype's version never worked.** `top_view_pipeline/top_view_pipeline.py`
+    reimplemented the KaliCalib network from scratch and could not load the
+    checkpoints it shipped with (its own loader raises "Checkpoint/model mismatch
+    looks large" — the weights have `deconv1..4` and a deeper `layer3`). Now
+    archived. The port imports the real definition from `third_party/KaliCalib`,
+    which loads the same checkpoint with **zero** missing/unexpected keys.
+  - Two traps worth remembering: the network **softmaxes internally**, so applying
+    another one flattens every peak to near-uniform and makes it look like the model
+    detects nothing; and a hardcoded `x[:, :, :-1]` slice in its skip connections
+    constrains input size — 960x540 works, 480x270 (the nominal config size),
+    480x288 and 640x352 all fail with a size mismatch.
+  - Verified on real broadcast footage: 42 keypoints above 0.5 confidence forming a
+    coherent perspective grid, and a fitted homography whose projected far sideline
+    tracks the real court boundary closely. Inlier ratios are modest by design
+    (26% @ 10px, 40% @ 20px, 71% @ 40px) because heatmaps are quarter-resolution,
+    so ±8px of quantization is inherent at 1080p — hence the 20px default threshold.
+  - The court model is FIBA (2800x1500cm), matching what KaliCalib was trained on.
+    NBA courts are slightly larger, so expect small systematic offsets on NBA
+    footage.
 
 The full original migration-mapping table (which specific old file becomes which
 new file, and every "delete outright" vs. "archive" decision) is not checked into

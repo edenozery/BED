@@ -6,10 +6,14 @@ unstructured research prototype (many competing implementations of the same idea
 tried and mostly abandoned), and is being rebuilt piece by piece into the installable
 `bed` package under `src/bed/`, one subsystem at a time, in order of maturity.
 
-**Current status:** ball detection + tracking (done), shot classification (one
-backend of five ported), player/possession tracking (not started), court
-calibration (not started). See "Project status" below for the details, and
-`CLAUDE.md` for the reasoning behind the reorg and conventions used.
+**Current status:** all five subsystems are ported — ball detection + tracking,
+shot classification (all five backends), player/possession tracking (bbox, pose,
+and SAM/SAMURAI mask refinement), training + data prep, and court calibration.
+
+What's *not* done: no model has been trained to convergence here, so every accuracy
+in `configs/models_registry.yaml` is still the original prototype's rather than
+reproduced — and several of those numbers are flagged as untrustworthy. See
+`CLAUDE.md` for the reorg reasoning, conventions, and the per-phase caveats.
 
 ## Install
 
@@ -67,6 +71,13 @@ masks: `sam2_samurai` (recommended — ~0.39 s/frame, temporally coherent) or `s
 (~2.86 s/frame, per-frame). Both need extra dependencies and are optional; see
 `docs/samurai_setup.md`.
 
+Court calibration is standalone — it produces a homography artifact rather than
+feeding the video pipeline:
+
+```bash
+bed calibrate --video game.mp4 --output homography.txt --overlay check.jpg
+```
+
 Run `bed <command> --help` for the full flag list on any command.
 
 ## Training
@@ -103,25 +114,26 @@ metrics and status (`production` / `candidate` / `overfit_flagged` / `experiment
 ```
 src/bed/               the new, actively-developed package
   common/               config, model registry, Detection/Track dataclasses, video I/O, geometry
-  detection/             YOLO-based detectors (ball, player; rim/pose are Phase 4 targets)
+  detection/             YOLO-based detectors (ball, player, rim, pose)
   tracking/              3 ball-tracking strategies behind one interface, + scene-cut detector
-  shot_classification/   ShotClassifier interface; resnet_lstm ported, 4 others stubbed
-  possession/            empty -- Phase 3
-  calibration/           empty -- Phase 5
-  data_prep/             dataset-building utilities shared by trainers
-  training/              empty -- Phase 4 (trainers will live here)
+  shot_classification/   ShotClassifier interface + all 5 backends
+  possession/            bbox state machine, pose-based, SAM/SAMURAI refinement
+  calibration/           KaliCalib court keypoints -> homography (standalone)
+  data_prep/             hoop features, rim-centric clips, embeddings
+  training/              shared loop + per-backend trainers
   pipeline/              empty -- end-to-end orchestrator, built once enough stages exist
   cli/                   `bed` command-line entrypoint
 
 configs/                 models_registry.yaml (see above), default.yaml, per-pipeline configs
-tests/unit/               pytest suite for src/bed/ (30 tests currently, all passing)
+tests/unit/               pytest suite for src/bed/ (130 tests, all passing)
 archive/                  historical prototype snapshots kept for reference only -- see archive/CLAUDE.md
 
 bed_pipeline/, bed_pose_pipeline/, basketball_tracking_linux/, top_view_pipeline/,
 training_scripts/, kalicalib_tools/, cut_detector/
-                          the ORIGINAL, still-untouched prototype code. Later reorg
-                          phases port pieces of this into src/bed/; until then it's
-                          left in place as the reference implementation.
+                          the ORIGINAL prototype code, left in place as the reference
+                          implementation. Everything worth carrying forward has now
+                          been ported into src/bed/; these are no longer the code to
+                          run, but are kept for provenance and comparison.
 ```
 
 ## Testing
@@ -130,9 +142,9 @@ training_scripts/, kalicalib_tools/, cut_detector/
 python3 -m pytest tests/unit -v
 ```
 
-All 30 tests are true unit tests on synthetic fixtures (no trained weights required)
-except `tests/unit/test_registry.py`, which checks the ball/player detector weights
-referenced by `configs/models_registry.yaml` actually exist on disk.
+All 130 tests are true unit tests on synthetic fixtures (no trained weights or
+video required) except `tests/unit/test_registry.py`, which checks that the weight
+paths referenced by `configs/models_registry.yaml` actually exist on disk.
 
 ## Reorg plan
 

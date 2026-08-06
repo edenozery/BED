@@ -140,3 +140,24 @@ possession:
         Requires hydra-core, iopath, eva-decord (the `samurai` extra) and is
         imported via sys.path because SAM2's setup.py declares python>=3.10 while
         this machine runs 3.9 (it imports and runs fine regardless).
+
+calibration:
+  kalicalib:
+    latest: v1
+    v1:
+      path: models/calibration/kalicalib/v1/model_challenge.pth
+      arch: kalicalib_resnet18_deconv
+      status: production
+      metrics: {keypoints_above_0.9_conf: 38, keypoints_above_0.5_conf: 42}
+      notes: >
+        Court-keypoint heatmap network (93 keypoints + background) from the vendored
+        third_party/KaliCalib. Loads into the VENDORED model definition with zero
+        missing/unexpected keys and produces a coherent perspective grid on real
+        broadcast footage.
+        Do NOT use top_view_pipeline/top_view_pipeline.py's from-scratch KaliCalibNet
+        with these weights -- it does not match the checkpoint (its own loader raises
+        "Checkpoint/model mismatch looks large") and never worked.
+        Two gotchas: the network softmaxes internally (a second softmax flattens all
+        peaks), and a hardcoded slice in its skip connections constrains input size
+        (960x540 verified working; 480x270/480x288/640x352 all fail).
+        model_test.pth is the same size and is the other released checkpoint.
