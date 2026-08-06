@@ -57,13 +57,31 @@ without checking the phase plan below first.
     Verified end to end on real footage. Note the pose trigger is *stricter* than
     bbox containment, so on sparse footage it can report no possession where the
     bbox strategy does — check the resolved-ball count first, not the pose model.
-- **Phase 4 (not started):** `src/bed/training/` + `src/bed/data_prep/` completion.
-  Port the remaining four shot-classifier backends onto a shared training-loop
-  module (plain PyTorch, no Lightning — decided during planning). The
-  trajectory-LSTM backend has the best documented result in the whole repo
-  (val_acc 0.928) but its training dataset
-  (`datasets/shot_vs_noshot_clips/hoop_centric_features/`) doesn't currently exist
-  on disk and needs regenerating first.
+- **Phase 4 (in progress):** `src/bed/training/` + `src/bed/data_prep/`.
+  - **Done:** `training/common.py` (one shared loop replacing the per-script copies;
+    plain PyTorch, no Lightning), and all four remaining backends ported —
+    `trajectory_lstm`, `vit_temporal` (+ its legacy MIL variant so old checkpoints
+    load), `slowfast`, `timesformer`. Trainers: `train_trajectory_lstm.py` and
+    `train_video_clip.py` (SlowFast and TimeSformer share one, since they take
+    identical input). Data prep: `hoop_features.py`, `build_hoop_features.py`,
+    `rim_centric.py`. `bed train` / `bed build-dataset` CLI.
+  - **Verified:** the rim-centric loader reproduces the prototype's exact
+    1136/284 train/val split on the real 1420-clip dataset; a real training epoch
+    runs end to end on real clips; a trained checkpoint round-trips into the
+    inference backend with zero key mismatches.
+  - **Not done:** actually training any backend to convergence, and regenerating
+    the full trajectory-LSTM dataset (see the note below).
+  - Two bugs fixed in the port, both documented in code: the prototype's
+    `GroupShuffleSplit(random_state=None)` + unseeded fallback made every run's
+    split different (so its reported accuracies were never comparable), and my own
+    first version of `fit()` initialized `best_val_acc = 0.0`, which silently wrote
+    no checkpoint at all for a run that never beat 0% accuracy.
+  - Gotchas worth knowing: TimeSformer requires 224px input while SlowFast uses
+    112px (its patch grid is baked into the pretrained position embeddings, and
+    112px fails with an opaque reshape error) — encoded in `ARCH_INPUT_SIZE`.
+    `infer_group_id` is a no-op on the rim-centric dataset (every clip infers its
+    own group), so the "group-aware" split degenerates to a random one there;
+    that's also what the prototype did, hence the matching split sizes.
 - **Phase 5 (not started):** `src/bed/calibration/`. Court/top-view homography.
   Confirmed via repo-wide grep to be 100% disconnected from every other subsystem
   today — keep it that way; it gets its own CLI, not a pipeline stage.

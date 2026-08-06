@@ -207,5 +207,87 @@ def track_possession(
     )
 
 
+@app.command("train")
+def train(
+    arch: str = typer.Argument(..., help="trajectory-lstm | slowfast | timesformer"),
+    data: Path = typer.Option(..., exists=True, help="Dataset root (.npz for trajectory-lstm, clip dir otherwise)"),
+    output_dir: Path = typer.Option(..., help="Where to write best_model.pt and history.json"),
+    epochs: int = typer.Option(30),
+    batch_size: int = typer.Option(8),
+    lr: float = typer.Option(1e-4),
+    val_split: float = typer.Option(0.2),
+    num_frames: int = typer.Option(32, help="Clip length for the video backends"),
+    seed: int = typer.Option(42),
+) -> None:
+    """Train a shot-classification backend.
+
+    Checkpoints are written in the same format `bed.shot_classification` loads, so a
+    trained model can be pointed at from configs/models_registry.yaml directly.
+    """
+    import logging
+
+    from bed.training.common import TrainingConfig
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    config = TrainingConfig(
+        epochs=epochs, batch_size=batch_size, lr=lr, val_split=val_split, seed=seed
+    )
+
+    normalized = arch.replace("_", "-")
+    if normalized == "trajectory-lstm":
+        from bed.training.train_trajectory_lstm import train_trajectory_lstm
+
+        result = train_trajectory_lstm(data, output_dir, config=config)
+    elif normalized in ("slowfast", "timesformer"):
+        from bed.training.train_video_clip import train_video_clip_model
+
+        result = train_video_clip_model(normalized, data, output_dir, config=config, num_frames=num_frames)
+    else:
+        raise typer.BadParameter(
+            f"Unknown architecture '{arch}'. Choices: trajectory-lstm | slowfast | timesformer. "
+            "(resnet-lstm and vit-temporal train from crop caches; not yet wired to this command.)"
+        )
+
+    typer.echo(f"best val_acc {result['best_val_acc']:.4f} -> {result['output_dir']}")
+
+
+@app.command("build-dataset")
+def build_dataset(
+    kind: str = typer.Argument(..., help="hoop-features"),
+    clips_root: Path = typer.Option(..., exists=True, help="Root containing per-class clip subdirectories"),
+    output: Path = typer.Option(..., help="Output .npz path"),
+    positive_dir: str = typer.Option("shot", help="Subdirectory holding positive-class clips"),
+    negative_dir: str = typer.Option("no_shot", help="Subdirectory holding negative-class clips"),
+    target_frames: int = typer.Option(150),
+    limit: Optional[int] = typer.Option(None, help="Process at most N clips per class (for a quick trial run)"),
+) -> None:
+    """Build a training dataset from raw clips.
+
+    `hoop-features` runs ball + rim detection over every clip and writes the 5-D
+    hoop-centric trajectory features the trajectory-LSTM trains on. This is the
+    expensive step -- roughly 40ms/frame/detector on this machine, so a full run
+    over the ~3400-clip shot/no_shot set is a multi-hour job. Use --limit first.
+    """
+    import logging
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+
+    if kind.replace("_", "-") != "hoop-features":
+        raise typer.BadParameter(f"Unknown dataset kind '{kind}'. Choices: hoop-features")
+
+    from bed.data_prep.build_hoop_features import build_hoop_feature_dataset
+
+    stats = build_hoop_feature_dataset(
+        clips_root=clips_root,
+        output=output,
+        class_dirs=[(negative_dir, 0), (positive_dir, 1)],
+        target_frames=target_frames,
+        limit=limit,
+    )
+    typer.echo(
+        f"wrote {stats['written']} clips ({stats['skipped']} skipped) -> {output}"
+    )
+
+
 if __name__ == "__main__":
     app()

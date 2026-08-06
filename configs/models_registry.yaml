@@ -24,6 +24,20 @@ detection:
       metrics: {map50: 0.987, map50_95: 0.739, precision: 0.967, recall: 0.959}
       source_run: basketball_detector/train_players_refs_nano
       status: production
+  rim_detector:
+    latest: v1
+    v1:
+      path: models/detection/rim/v1/best.pt
+      arch: yolov8n
+      classes: [ball, basket]
+      metrics: {map50: 0.958, map50_95: 0.587}
+      source_run: basketball_detector/train_nba_ball_basket
+      status: production
+      notes: >
+        Locates the hoop for bed.data_prep.build_hoop_features (the trajectory-LSTM's
+        hoop-relative coordinates). Chosen over train_basket_zoomed (43 epochs,
+        incomplete) and train_2class_combined8 (2 epochs) as the only fully-converged
+        basket run. Class 1 'basket' is what the rim lookup matches.
 
 # The categories below are not yet ported into src/bed/ (Phase 2-3). Paths still
 # point at the original prototype locations so the tribal knowledge captured during

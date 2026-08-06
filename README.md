@@ -69,6 +69,25 @@ masks: `sam2_samurai` (recommended — ~0.39 s/frame, temporally coherent) or `s
 
 Run `bed <command> --help` for the full flag list on any command.
 
+## Training
+
+```bash
+# Build the trajectory-LSTM's feature dataset from raw clips (expensive -- runs ball
+# and rim detection over every clip; use --limit for a trial run first)
+bed build-dataset hoop-features \
+    --clips-root datasets/shot_vs_noshot_clips \
+    --output data/processed/hoop_features.npz --limit 20
+
+# Train a backend; checkpoints land in the format bed.shot_classification loads
+bed train trajectory-lstm --data data/processed/hoop_features.npz --output-dir runs/traj1
+bed train slowfast    --data datasets/shot_vs_noshot_clips/shot_made_missed_small_rim_centric_small --output-dir runs/sf1
+bed train timesformer --data datasets/shot_vs_noshot_clips/shot_made_missed_small_rim_centric_small --output-dir runs/tsf1
+```
+
+Each run writes `best_model.pt` and `history.json` (rewritten every epoch, so an
+interrupted run still leaves usable metrics). Point a `configs/models_registry.yaml`
+entry at the checkpoint to make it loadable by name.
+
 ## Which models are "the" models
 
 `configs/models_registry.yaml` is the single source of truth for which trained
