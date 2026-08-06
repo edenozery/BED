@@ -144,6 +144,37 @@ decisions.
   earlier attempt to match old prototype pins caused a dependency conflict with the
   already-installed torch/ultralytics stack — resolved by dropping the upper bound).
 
+## Retraining the shot classifier honestly (in progress)
+
+The prototype's shot/no-shot accuracies are not trustworthy (see the Phase 4 note
+and the `trajectory_lstm` registry entry). The machinery for an honest retrain of
+the ResNet-LSTM now exists:
+
+- **`bed.training.common.group_by_id_proximity` is the load-bearing piece.** Clip
+  filenames (`10034_cropped`) carry no play identifier, so `infer_group_id` returns
+  3369 groups for 3441 clips — grouping in name only, which is how near-duplicate
+  windows of one play ended up on both sides of the split. Clustering by clip-ID
+  proximity (gap ≤ 5) gives 1206 real groups. It is namespaced by class directory
+  because 72 IDs appear in **both** `shot/` and `no_shot/`, so a bare ID is
+  ambiguous. It cannot catch a shot clip and a no_shot clip that were temporally
+  adjacent in the source footage — same-play duplicates share a label, so they
+  share a directory, which is the case that matters.
+- **`bed build-dataset shot-embeddings`** caches ball-crop ResNet features once
+  (~6.5 h at ~6.2 s/clip, resumable — cached clips are skipped). Training then
+  touches no video and runs no CNN, so a run takes seconds and random search is
+  practical. Uses **stock ImageNet** weights, not the deployed checkpoint's ResNet,
+  which would seed a "fresh" retrain with weights fitted on the same leaky data.
+  The backbone is frozen, so this cannot reproduce the prototype's
+  freeze-then-unfreeze schedule — a deliberate trade for cheap search.
+- **`bed tune`** runs random search (not grid: with 8 hyperparameters a grid spends
+  most of its budget varying dimensions the model doesn't care about). Every trial
+  uses the same grouped split — tuning on a leaky one would select whichever config
+  memorizes duplicates best, which is worse than not tuning.
+
+**Expect the honest number to be lower than the prototype's 0.854.** That would be
+the correct result, not a regression: it would mean the old figure was partly
+measuring memorization. Record whatever it actually is.
+
 ## Conventions established so far
 
 - **Pluggable-backend interfaces** wherever the original prototype had multiple

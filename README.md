@@ -100,6 +100,28 @@ Each run writes `best_model.pt` and `history.json` (rewritten every epoch, so an
 interrupted run still leaves usable metrics). Point a `configs/models_registry.yaml`
 entry at the checkpoint to make it loadable by name.
 
+### Retraining and tuning the shot/no-shot classifier
+
+```bash
+# One-time: cache ball-crop ResNet embeddings for every clip.
+# ~6.2 s/clip (~6.5h for the full 3441-clip set) and resumable -- re-running skips
+# whatever is already cached, so an interrupted run just picks up where it stopped.
+bed build-dataset shot-embeddings \
+    --clips-root datasets/shot_vs_noshot_clips \
+    --output data/processed/shot_embeddings
+
+# Then training is seconds per run, which makes random search practical
+bed tune --cache-dir data/processed/shot_embeddings \
+         --output-dir outputs/hpo --trials 30
+```
+
+The split is grouped by clip-ID proximity, because this dataset is full of
+overlapping windows cut from the same play — 82% of adjacent clip IDs are within 5
+of each other. A random split lets those near-duplicates straddle train and val,
+which inflates accuracy; tuning on such a split is worse still, since it selects
+whichever configuration memorizes duplicates best. Expect honestly-split numbers to
+come in **below** the prototype's reported figures.
+
 ## Which models are "the" models
 
 `configs/models_registry.yaml` is the single source of truth for which trained
