@@ -70,7 +70,10 @@ without checking the phase plan below first.
     runs end to end on real clips; a trained checkpoint round-trips into the
     inference backend with zero key mismatches.
   - **Not done:** actually training any backend to convergence, and regenerating
-    the full trajectory-LSTM dataset (see the note below).
+    the *full* trajectory-LSTM dataset. The builder is verified working on a
+    12-clip trial (raw clips → detection → features → training → checkpoint, all
+    via the CLI), measured at **6.75 s/clip**, so the full 3441-clip shot/no_shot
+    set is roughly a **6.5-hour** run. Nothing else is blocked on it.
   - Two bugs fixed in the port, both documented in code: the prototype's
     `GroupShuffleSplit(random_state=None)` + unseeded fallback made every run's
     split different (so its reported accuracies were never comparable), and my own

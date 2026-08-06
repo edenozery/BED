@@ -72,8 +72,9 @@ Run `bed <command> --help` for the full flag list on any command.
 ## Training
 
 ```bash
-# Build the trajectory-LSTM's feature dataset from raw clips (expensive -- runs ball
-# and rim detection over every clip; use --limit for a trial run first)
+# Build the trajectory-LSTM's feature dataset from raw clips. This runs ball and rim
+# detection over every clip -- measured at ~6.75 s/clip, so the full ~3400-clip
+# shot/no_shot set is roughly a 6.5-hour job. Use --limit for a trial run first.
 bed build-dataset hoop-features \
     --clips-root datasets/shot_vs_noshot_clips \
     --output data/processed/hoop_features.npz --limit 20
