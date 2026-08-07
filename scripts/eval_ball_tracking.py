@@ -117,19 +117,29 @@ def main() -> int:
         # dominates the cost of a short gap
         samurai_tracker = SamuraiTracker()
 
+    def fills_for(label, resolved, video):
+        """Gap-filling variants of one resolved trajectory."""
+        rows = []
+        if not args.max_gap:
+            return rows
+        rows.append((f"{label} + interp-fill", interpolate_gaps(resolved, max_gap=args.max_gap)))
+        if samurai_tracker is not None and video is not None:
+            from bed.tracking.samurai_bridge import bridge_gaps_with_samurai
+
+            rows.append((f"{label} + SAMURAI-fill", bridge_gaps_with_samurai(
+                resolved, str(video), max_gap=args.max_gap, tracker=samurai_tracker)))
+        return rows
+
     def rows_for(candidates, video=None):
         baseline = [max(c, key=lambda d: d.conf) if c else None for c in candidates]
         out = [("raw detections (no tracking)", baseline)]
+        # raw detections + a filler, i.e. no frame-to-frame association at all --
+        # worth isolating because the trackers have so far scored *below* raw
+        out.extend(fills_for("raw", baseline, video))
         for name in args.strategies:
             resolved = select_strategy(name).track(candidates)
             out.append((name, resolved))
-            if args.max_gap:
-                out.append((f"{name} + interp-fill", interpolate_gaps(resolved, max_gap=args.max_gap)))
-                if samurai_tracker is not None and video is not None:
-                    from bed.tracking.samurai_bridge import bridge_gaps_with_samurai
-
-                    out.append((f"{name} + SAMURAI-fill", bridge_gaps_with_samurai(
-                        resolved, str(video), max_gap=args.max_gap, tracker=samurai_tracker)))
+            out.extend(fills_for(name, resolved, video))
         return out
 
     # Pool every clip's frames into one sequence so the result is per-frame rather
