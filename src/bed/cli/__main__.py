@@ -332,6 +332,50 @@ def build_dataset(
     )
 
 
+@app.command("prepare-clips")
+def prepare_clips(
+    stage: str = typer.Argument(..., help="detect | track | embed | all"),
+    clips_root: Path = typer.Option(..., exists=True, help="Root with per-class clip subdirectories"),
+    out_root: Path = typer.Option(Path("data/processed"), help="Where the stage caches live"),
+    frame_stride: int = typer.Option(2, help="Detect/embed on every Nth frame"),
+    conf: float = typer.Option(0.10, help="Detector confidence threshold"),
+    strategy: Optional[str] = typer.Option(None, help="Tracking strategy (default: raw)"),
+    fill: Optional[str] = typer.Option(None, help="Gap filling (default: samurai)"),
+    max_gap: Optional[int] = typer.Option(None, help="Longest gap to fill (default: 25)"),
+    limit: Optional[int] = typer.Option(None, help="Process at most N clips per class"),
+) -> None:
+    """Build the clip dataset in three independently-cached stages.
+
+    detect -> raw YOLO candidates per frame   (~6.2h, the expensive one, run once)
+    track  -> one ball position per frame     (~0.5h, reads stage 1, cheap to redo)
+    embed  -> ResNet embeddings from crops    (~1.5h, uses stage 2's positions)
+
+    Splitting them means changing the tracker or the crop no longer costs a full
+    re-detection. Every stage skips clips it has already written, so runs resume.
+    """
+    import logging
+
+    from bed.data_prep.clip_stages import detect_clips, embed_clips, track_clips
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    detections, tracks, embeddings = (out_root / "detections", out_root / "tracks",
+                                      out_root / "embeddings")
+    stage = stage.lower()
+    if stage not in ("detect", "track", "embed", "all"):
+        raise typer.BadParameter("stage must be detect | track | embed | all")
+
+    if stage in ("detect", "all"):
+        s = detect_clips(clips_root, detections, frame_stride=frame_stride, conf=conf, limit=limit)
+        typer.echo(f"detect: {s['written']} written, {s['skipped']} cached, {s['failed']} failed -> {detections}")
+    if stage in ("track", "all"):
+        s = track_clips(detections, clips_root, tracks, strategy=strategy, fill=fill,
+                        max_gap=max_gap, limit=limit)
+        typer.echo(f"track: {s['written']} written, {s['skipped']} cached, {s['failed']} failed -> {tracks}")
+    if stage in ("embed", "all"):
+        s = embed_clips(tracks, clips_root, embeddings, limit=limit)
+        typer.echo(f"embed: {s['written']} written, {s['skipped']} cached, {s['failed']} failed -> {embeddings}")
+
+
 @app.command("tune")
 def tune(
     cache_dir: Path = typer.Option(..., exists=True, help="Cached embeddings directory"),
