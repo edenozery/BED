@@ -139,21 +139,42 @@ def main() -> int:
             is_filled = idx in filled
             colour = FILL_COLOR if is_filled else RAW_COLOR
             x1, y1, x2, y2 = (int(v) for v in det.bbox)
-            pad = 6
-            cv2.rectangle(canvas, (x1 - pad, y1 - pad), (x2 + pad, y2 + pad), colour, 3)
-            cv2.putText(canvas, "TRACKER" if is_filled else "DETECTED",
-                        (x1 - pad, y1 - pad - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.7, colour, 2)
+            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
 
-        # header + legend
-        cv2.rectangle(canvas, (0, 0), (width, 78), (0, 0, 0), -1)
-        cv2.putText(canvas, f"{label}   frame {idx}", (16, 30),
+            # A 32px ball on a 1080p frame is far too small to read at a glance, so
+            # the state is signalled three ways: a whole-frame border, a large ring
+            # with crosshairs pointing at the ball, and a zoomed inset.
+            cv2.rectangle(canvas, (0, 0), (width - 1, height - 1), colour, 18)
+            cv2.circle(canvas, (cx, cy), 46, colour, 4)
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                cv2.line(canvas, (cx + dx * 60, cy + dy * 60),
+                         (cx + dx * 130, cy + dy * 130), colour, 3)
+            cv2.rectangle(canvas, (x1 - 4, y1 - 4), (x2 + 4, y2 + 4), colour, 2)
+
+            # zoomed inset of the ball region, bottom-right
+            half = 90
+            sx1, sy1 = max(0, cx - half), max(0, cy - half)
+            sx2, sy2 = min(width, cx + half), min(height, cy + half)
+            patch = frames[idx][sy1:sy2, sx1:sx2]
+            if patch.size:
+                zoom = cv2.resize(patch, (300, 300), interpolation=cv2.INTER_NEAREST)
+                cv2.circle(zoom, (150, 150), int(46 * 300 / (2 * half)), colour, 3)
+                canvas[height - 320:height - 20, width - 320:width - 20] = zoom
+                cv2.rectangle(canvas, (width - 320, height - 320),
+                              (width - 20, height - 20), colour, 5)
+
+        # header: the current state in large type, since that is the whole point
+        state_text = "no ball reported"
+        state_colour = (170, 170, 170)
+        if det is not None:
+            state_text = "TRACKER FILLED (no detection)" if idx in filled else "YOLO DETECTED"
+            state_colour = FILL_COLOR if idx in filled else RAW_COLOR
+
+        cv2.rectangle(canvas, (0, 0), (width, 128), (0, 0, 0), -1)
+        cv2.putText(canvas, state_text, (24, 62), cv2.FONT_HERSHEY_SIMPLEX, 1.7, state_colour, 4)
+        suffix = "   [ground truth: BALL NOT VISIBLE]" if (annotation is not None and not annotation.visible) else ""
+        cv2.putText(canvas, f"{label}   frame {idx}{suffix}", (24, 106),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 255, 255), 2)
-        for i, (text, colour) in enumerate([
-            ("GREEN = YOLO detection", RAW_COLOR),
-            ("MAGENTA = tracker filled", FILL_COLOR),
-            ("YELLOW = ground truth", GT_COLOR),
-        ]):
-            cv2.putText(canvas, text, (16 + i * 330, 62), cv2.FONT_HERSHEY_SIMPLEX, 0.6, colour, 2)
 
         writer.write(canvas)
 
