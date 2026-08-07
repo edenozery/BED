@@ -41,9 +41,13 @@ output/
 SAMURAI/
 third_party/
 
-# new project layout: large/generated artifacts live here, never committed
-data/
+# new project layout: large/generated artifacts live here, never committed.
+# NOTE: `data/*` not `data/`, because git cannot re-include anything inside a
+# wholly-excluded directory -- a bare `data/` makes the !data/ground_truth
+# negation below silently do nothing.
+data/*
 models/
 outputs/
-# hand-labeled ground truth lives under data/ (already ignored); keep the dir
+
+# hand-labeled ground truth is irreplaceable human effort -- always tracked
 !data/ground_truth/
