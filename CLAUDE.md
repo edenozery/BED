@@ -225,28 +225,41 @@ scores those correct by construction. The remaining 121 frames (98 visible) carr
 independent information: 41 where the detector was confidently *wrong*, 57 where it
 found nothing but the ball was visible, 23 genuinely absent.
 
-On those 121 frames:
+On the informative subset, and pooled over all 330 frames with gap-filling enabled
+(`--max-gap 25`, which matters -- at 15 the longest detector gap is excluded and
+SAMURAI's advantage disappears):
 
-| strategy | accuracy | recall | FP on absent frames |
+| strategy | accuracy | FP on absent frames | p90 err |
 |---|---|---|---|
-| raw detections (no tracking) | 0.388 | 0.418 | 0.000 |
-| bytetrack | 0.327 | 0.347 | 0.000 |
-| offline_dp | 0.306 | 0.316 | 0.000 |
-| windowed_dp | 0.153 | 0.153 | 0.000 |
-| bytetrack + gap-fill | 0.704 | 0.796 | **1.000** |
-| offline_dp + gap-fill | 0.643 | 0.694 | **0.478** |
+| **raw + SAMURAI-fill** | **0.951** | 1.000 | **12.6** |
+| bytetrack + SAMURAI-fill | 0.948 | 1.000 | 14.5 |
+| raw + interp-fill | 0.919 | 1.000 | 15.6 |
+| bytetrack + interp-fill | 0.915 | 1.000 | 16.1 |
+| offline_dp + SAMURAI-fill | 0.896 | 1.000 | 23.7 |
+| raw detections (no fill) | 0.805 | 0.000 | 5.4 |
+| bytetrack alone | 0.779 | 0.000 | 5.4 |
+| windowed_dp | 0.326 | 0.000 | 4.3 |
 
-Three conclusions, all of which contradict how the code is currently wired:
+**The best configuration is the simplest: raw highest-confidence detection plus
+SAMURAI gap-bridging, with no frame-to-frame association at all.** All three
+tracking strategies score *below* raw detections on their own, and putting
+bytetrack ahead of SAMURAI makes both accuracy and p90 worse. The association layer
+-- roughly 600 lines including a ResNet-embedding similarity graph and two Viterbi
+implementations -- is beaten by `max(candidates, key=conf)`.
 
-1. **No tracker beats raw highest-confidence detection.** All three association
-   strategies score *below* doing nothing. Their logic is not earning its place.
-2. **`windowed_dp` is the worst by a wide margin** (0.153 vs 0.388) — and it is what
-   `bed classify-shots` uses. It gates transitions on ResNet appearance similarity,
-   which on hard frames appears to reject correct detections.
-3. **Gap-filling is the only thing that helps, and it is not free.** It roughly
-   doubles accuracy but invents a ball in *every* genuinely-absent frame
-   (FP 1.000). Whether that trade is acceptable depends on the downstream consumer;
-   it is currently applied without that being a considered decision.
+**False positives are 1.000 for every filler.** All of them invent a ball in all 23
+genuinely-absent frames. Gap-filling improves *where* the ball is placed, never
+*whether* one should be. Nothing tested addresses this: not interpolation, not
+SAMURAI, not mask-size thresholding, not gap-length capping (real gaps are
+19/6/4/4/4/3/3 frames, absent runs 9/2/3/9 -- they overlap). This is the dominant
+remaining defect in ball tracking. `scripts/render_tracking_video.py` shows it
+directly: on a red-tinted (ball-absent) frame you can watch a magenta box track
+something on the sideline with full confidence.
+
+Caveat on the SAMURAI margin: most of its advantage over interpolation comes from a
+single 19-frame gap. Deterministic rather than seed-noise, but a sample of one gap
+on one clip -- worth confirming on a second labeled clip before treating 0.951 as
+settled.
 
 Median localization error is ~0px across the board and should be ignored — it is an
 artifact of most labels being accepted detector output.
