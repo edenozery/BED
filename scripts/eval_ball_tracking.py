@@ -48,6 +48,8 @@ def parse_args() -> argparse.Namespace:
                         help="Correct if within this many ball radii of the true centre")
     parser.add_argument("--max-gap", type=int, default=15, help="Gap-fill length (0 disables)")
     parser.add_argument("--strategies", nargs="+", default=STRATEGIES)
+    parser.add_argument("--samurai", action="store_true",
+                        help="Also evaluate SAMURAI gap-bridging against linear interpolation")
     return parser.parse_args()
 
 
@@ -96,25 +98,38 @@ def main() -> int:
         print(f"{video.name}: {len(annotations)} labeled frames "
               f"({visible} visible, {len(annotations) - visible} not), "
               f"detected over {len(candidates)}")
-        clips.append((candidates, annotations))
+        clips.append((candidates, annotations, video))
 
     if not clips:
         print("nothing to evaluate")
         return 1
 
-    total = sum(len(a) for _, a in clips)
-    total_visible = sum(sum(1 for x in a if x.visible) for _, a in clips)
+    total = sum(len(a) for _, a, _ in clips)
+    total_visible = sum(sum(1 for x in a if x.visible) for _, a, _ in clips)
     print(f"\npooled: {total} labeled frames across {len(clips)} clip(s), "
           f"{total_visible} visible / {total - total_visible} not visible\n")
 
-    def rows_for(candidates):
+    samurai_tracker = None
+    if args.samurai:
+        from bed.possession.samurai_backend import SamuraiTracker
+
+        # built once and reused across every gap and strategy -- checkpoint loading
+        # dominates the cost of a short gap
+        samurai_tracker = SamuraiTracker()
+
+    def rows_for(candidates, video=None):
         baseline = [max(c, key=lambda d: d.conf) if c else None for c in candidates]
         out = [("raw detections (no tracking)", baseline)]
         for name in args.strategies:
             resolved = select_strategy(name).track(candidates)
             out.append((name, resolved))
             if args.max_gap:
-                out.append((f"{name} + gap-fill", interpolate_gaps(resolved, max_gap=args.max_gap)))
+                out.append((f"{name} + interp-fill", interpolate_gaps(resolved, max_gap=args.max_gap)))
+                if samurai_tracker is not None and video is not None:
+                    from bed.tracking.samurai_bridge import bridge_gaps_with_samurai
+
+                    out.append((f"{name} + SAMURAI-fill", bridge_gaps_with_samurai(
+                        resolved, str(video), max_gap=args.max_gap, tracker=samurai_tracker)))
         return out
 
     # Pool every clip's frames into one sequence so the result is per-frame rather
@@ -122,24 +137,27 @@ def main() -> int:
     # 300-frame one). Frame indices are rebased by a running offset -- annotations
     # index into the prediction list, so without this clip 2's frame 0 would score
     # against clip 1's frame 0.
-    labels = [name for name, _ in rows_for(clips[0][0])]
+    # computed once per clip: rows_for may run SAMURAI, which is far too expensive
+    # to invoke twice just to discover the row labels
+    per_clip = [(rows_for(c, v), a, len(c)) for c, a, v in clips]
+    labels = [name for name, _ in per_clip[0][0]]
     pooled = {name: ([], []) for name in labels}
     offset = 0
-    for candidates, annotations in clips:
-        for name, predictions in rows_for(candidates):
+    for rows, annotations, n_frames in per_clip:
+        for name, predictions in rows:
             preds, anns = pooled[name]
             preds.extend(predictions)
             anns.extend([
                 type(a)(**{**vars(a), "frame": a.frame + offset}) for a in annotations
             ])
-        offset += len(candidates)
+        offset += n_frames
 
-    print(f"{'strategy':<30} {'acc':>6} {'recall':>7} {'FP':>6} {'med px':>7} {'p90 px':>7}")
+    print(f"{'strategy':<34} {'acc':>6} {'recall':>7} {'FP':>6} {'med px':>7} {'p90 px':>7}")
     print("-" * 68)
     for name in labels:
         predictions, annotations = pooled[name]
         m = evaluate_tracking(predictions, annotations, tolerance_radii=args.tolerance_radii)
-        print(f"{name:<30} {m.accuracy:>6.3f} {m.recall:>7.3f} {m.false_positive_rate:>6.3f} "
+        print(f"{name:<34} {m.accuracy:>6.3f} {m.recall:>7.3f} {m.false_positive_rate:>6.3f} "
               f"{m.median_error_px:>7.1f} {m.p90_error_px:>7.1f}")
     print("\n(acc/recall are over frames where the ball IS visible; "
           "FP is over frames where it is not)")
