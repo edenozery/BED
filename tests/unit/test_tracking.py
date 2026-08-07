@@ -84,3 +84,37 @@ def test_offline_dp_segments_split_at_cuts():
     assert tracker._segments((0, 10), {5}) == [(0, 4), (6, 10)]
     assert tracker._segments((0, 10), set()) == [(0, 10)]
     assert tracker._segments((0, 10), {3, 7}) == [(0, 2), (4, 6), (8, 10)]
+
+
+def test_offline_dp_follows_a_moving_ball_rather_than_declaring_it_absent():
+    """Regression: transition cost used raw squared pixels, so at 1080p a normal
+    ~20px/frame ball motion cost ~8x more than declaring "no ball". The DP returned
+    "no ball" for 29 of 30 frames on real footage (0.033 accuracy against
+    hand-labeled ground truth). Cost is now normalized by max_dist.
+    """
+    from bed.common.detections import Detection
+    from bed.tracking.offline_dp_strategy import OfflineDPTracker
+
+    # a ball moving 20px/frame -- entirely ordinary motion at 1080p
+    frames = [[Detection(frame=i, cls=0, x1=100 + 20 * i, y1=500, x2=120 + 20 * i, y2=520, conf=0.85)]
+              for i in range(20)]
+
+    resolved = OfflineDPTracker().track(frames)
+    assert sum(1 for d in resolved if d is not None) == 20
+
+
+def test_offline_dp_motion_cost_is_resolution_independent():
+    """A jump of max_dist should cost lambda_dist whatever the pixel scale, so the
+    defaults don't silently break on a different resolution."""
+    from bed.common.detections import Detection
+    from bed.tracking.offline_dp_strategy import OfflineDPTracker
+
+    def cost(dist, max_dist):
+        t = OfflineDPTracker(lambda_dist=1.0, max_dist=max_dist)
+        a = Detection(frame=0, cls=0, x1=0, y1=0, x2=10, y2=10, conf=0.9)
+        b = Detection(frame=1, cls=0, x1=dist, y1=0, x2=dist + 10, y2=10, conf=0.9)
+        return t._transition_cost(a, b)
+
+    assert cost(150, 150) == pytest.approx(1.0)
+    assert cost(300, 300) == pytest.approx(1.0)   # same relative jump, same cost
+    assert cost(75, 150) == pytest.approx(0.25)   # half the reach -> quarter the cost
