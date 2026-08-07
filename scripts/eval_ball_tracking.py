@@ -39,8 +39,10 @@ STRATEGIES = ["bytetrack", "offline_dp", "windowed_dp"]
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--video", type=Path, required=True)
-    parser.add_argument("--annotations", type=Path, required=True)
+    parser.add_argument("--video", type=Path, nargs="+", required=True,
+                        help="One or more videos; pair each with the matching --annotations")
+    parser.add_argument("--annotations", type=Path, nargs="+", required=True,
+                        help="Ground-truth JSONL per video, in the same order")
     parser.add_argument("--conf", type=float, default=0.10, help="Detector confidence threshold")
     parser.add_argument("--tolerance-radii", type=float, default=2.0,
                         help="Correct if within this many ball radii of the true centre")
@@ -49,50 +51,93 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> int:
-    args = parse_args()
-    annotations = read_annotations(args.annotations)
-    if not annotations:
-        print(f"no annotations in {args.annotations}")
-        return 1
-    last_frame = max(a.frame for a in annotations)
-    print(f"{len(annotations)} annotated frames (up to frame {last_frame})")
-
-    # Detect once and reuse, so differences between strategies are the strategies
+def detect_clip(video: Path, last_frame: int, conf: float, need_embeddings: bool) -> List[List[Detection]]:
+    """Detect once per clip; every strategy then scores the same detections, so
+    differences between them measure tracking rather than re-rolled detection noise."""
     from bed.detection.ball import BallDetector
     from bed.shot_classification.resnet_lstm import ResNetLSTMShotClassifier
 
-    detector = BallDetector(conf_threshold=args.conf)
+    detector = BallDetector(conf_threshold=conf)
     embedder = None
-
     candidates: List[List[Detection]] = []
-    with VideoReader(args.video) as reader:
+    with VideoReader(video) as reader:
         for idx, frame in enumerate(reader.frames()):
             if idx > last_frame:
                 break
             found = detector.detect(frame, frame_idx=idx)
-            if "windowed_dp" in args.strategies and found:
-                # this strategy gates transitions on appearance similarity, so it
-                # needs embeddings the others don't
+            if need_embeddings and found:
+                # windowed_dp gates transitions on appearance similarity, so it needs
+                # embeddings the other strategies don't
                 if embedder is None:
                     embedder = ResNetLSTMShotClassifier()
                 for d in found:
                     d.embedding = embedder.embed(frame, d).tolist()
             candidates.append(found)
-    print(f"detected over {len(candidates)} frames "
-          f"({sum(1 for c in candidates if c)} with at least one candidate)\n")
+    return candidates
 
-    baseline = [max(c, key=lambda d: d.conf) if c else None for c in candidates]
-    rows = [("raw detections (no tracking)", baseline)]
-    for name in args.strategies:
-        resolved = select_strategy(name).track(candidates)
-        rows.append((name, resolved))
-        if args.max_gap:
-            rows.append((f"{name} + gap-fill", interpolate_gaps(resolved, max_gap=args.max_gap)))
+
+def main() -> int:
+    args = parse_args()
+    if len(args.video) != len(args.annotations):
+        print(f"got {len(args.video)} videos but {len(args.annotations)} annotation files; "
+              "pass them in matching order")
+        return 1
+
+    need_embeddings = "windowed_dp" in args.strategies
+    clips = []
+    for video, ann_path in zip(args.video, args.annotations):
+        annotations = read_annotations(ann_path)
+        if not annotations:
+            print(f"skipping {video.name}: no annotations in {ann_path}")
+            continue
+        last_frame = max(a.frame for a in annotations)
+        candidates = detect_clip(video, last_frame, args.conf, need_embeddings)
+        visible = sum(1 for a in annotations if a.visible)
+        print(f"{video.name}: {len(annotations)} labeled frames "
+              f"({visible} visible, {len(annotations) - visible} not), "
+              f"detected over {len(candidates)}")
+        clips.append((candidates, annotations))
+
+    if not clips:
+        print("nothing to evaluate")
+        return 1
+
+    total = sum(len(a) for _, a in clips)
+    total_visible = sum(sum(1 for x in a if x.visible) for _, a in clips)
+    print(f"\npooled: {total} labeled frames across {len(clips)} clip(s), "
+          f"{total_visible} visible / {total - total_visible} not visible\n")
+
+    def rows_for(candidates):
+        baseline = [max(c, key=lambda d: d.conf) if c else None for c in candidates]
+        out = [("raw detections (no tracking)", baseline)]
+        for name in args.strategies:
+            resolved = select_strategy(name).track(candidates)
+            out.append((name, resolved))
+            if args.max_gap:
+                out.append((f"{name} + gap-fill", interpolate_gaps(resolved, max_gap=args.max_gap)))
+        return out
+
+    # Pool every clip's frames into one sequence so the result is per-frame rather
+    # than a mean of per-clip means (which would let a 30-frame clip outweigh a
+    # 300-frame one). Frame indices are rebased by a running offset -- annotations
+    # index into the prediction list, so without this clip 2's frame 0 would score
+    # against clip 1's frame 0.
+    labels = [name for name, _ in rows_for(clips[0][0])]
+    pooled = {name: ([], []) for name in labels}
+    offset = 0
+    for candidates, annotations in clips:
+        for name, predictions in rows_for(candidates):
+            preds, anns = pooled[name]
+            preds.extend(predictions)
+            anns.extend([
+                type(a)(**{**vars(a), "frame": a.frame + offset}) for a in annotations
+            ])
+        offset += len(candidates)
 
     print(f"{'strategy':<30} {'acc':>6} {'recall':>7} {'FP':>6} {'med px':>7} {'p90 px':>7}")
     print("-" * 68)
-    for name, predictions in rows:
+    for name in labels:
+        predictions, annotations = pooled[name]
         m = evaluate_tracking(predictions, annotations, tolerance_radii=args.tolerance_radii)
         print(f"{name:<30} {m.accuracy:>6.3f} {m.recall:>7.3f} {m.false_positive_rate:>6.3f} "
               f"{m.median_error_px:>7.1f} {m.p90_error_px:>7.1f}")
