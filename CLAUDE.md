@@ -211,6 +211,46 @@ Tooling notes:
   confound when comparing against its numbers.
 - `bed tune` runs random search over 8 hyperparameters.
 
+## Ball tracking: measured for the first time
+
+`data/ground_truth/finals2025.jsonl` holds 330 hand-labeled frames of
+`videos/finals2025.mp4` (307 visible, 23 genuinely absent), across four segments
+chosen by `scripts/find_hard_segments.py` for occlusion, ambiguity and scene cuts.
+It is **tracked in git** — irreplaceable human effort. Evaluate with
+`scripts/eval_ball_tracking.py`.
+
+**Read the numbers on the informative subset, not the full 330.** 209 of the 330
+labels are the detector's own output ratified by a keypress, so "raw detections"
+scores those correct by construction. The remaining 121 frames (98 visible) carry
+independent information: 41 where the detector was confidently *wrong*, 57 where it
+found nothing but the ball was visible, 23 genuinely absent.
+
+On those 121 frames:
+
+| strategy | accuracy | recall | FP on absent frames |
+|---|---|---|---|
+| raw detections (no tracking) | 0.388 | 0.418 | 0.000 |
+| bytetrack | 0.327 | 0.347 | 0.000 |
+| offline_dp | 0.306 | 0.316 | 0.000 |
+| windowed_dp | 0.153 | 0.153 | 0.000 |
+| bytetrack + gap-fill | 0.704 | 0.796 | **1.000** |
+| offline_dp + gap-fill | 0.643 | 0.694 | **0.478** |
+
+Three conclusions, all of which contradict how the code is currently wired:
+
+1. **No tracker beats raw highest-confidence detection.** All three association
+   strategies score *below* doing nothing. Their logic is not earning its place.
+2. **`windowed_dp` is the worst by a wide margin** (0.153 vs 0.388) — and it is what
+   `bed classify-shots` uses. It gates transitions on ResNet appearance similarity,
+   which on hard frames appears to reject correct detections.
+3. **Gap-filling is the only thing that helps, and it is not free.** It roughly
+   doubles accuracy but invents a ball in *every* genuinely-absent frame
+   (FP 1.000). Whether that trade is acceptable depends on the downstream consumer;
+   it is currently applied without that being a considered decision.
+
+Median localization error is ~0px across the board and should be ignored — it is an
+artifact of most labels being accepted detector output.
+
 ## Conventions established so far
 
 - **Pluggable-backend interfaces** wherever the original prototype had multiple
