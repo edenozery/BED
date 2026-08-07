@@ -15,6 +15,21 @@ detection:
       metrics: {map50: 0.943, map50_95: 0.637, precision: 0.924, recall: 0.915}
       source_run: basketball_detector/train_big_nba_ball_fast_medium_model3
       status: production
+      notes: >
+        Trained at imgsz=1280 on whole frames -- which is why it must be run WITHOUT
+        tiling. Re-measured here on the 478 held-out test images
+        (scripts/eval_ball_detector.py):
+          tiled=False  conf>=0.10: P=0.898 R=0.913 F1=0.906  (37 false positives)
+          tiled=False  conf>=0.50: P=0.924 R=0.877 F1=0.900  (26 false positives)
+          tiled=True   conf>=0.10: P=0.373 R=0.539 F1=0.441 (325 false positives)
+        Tiling more than halves F1 and produces ~9x the false positives, because a
+        640px tile shows the ball at a scale the model never saw in training. It was
+        inherited from the prototype's predict_video.py and was the default here
+        until this measurement; bed.detection.yolo_backend now defaults to
+        tiled=False. Mean IoU of matched boxes is 0.838, so localization is good
+        when it fires.
+        On raw broadcast video the practical effect is large: ball found in 78% of
+        frames untiled vs 52% tiled (1920x1080 footage).
   player_detector:
     latest: v1
     v1:

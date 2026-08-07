@@ -1,10 +1,24 @@
-"""Generic Ultralytics YOLO wrapper with tiled inference for high-resolution frames.
+"""Generic Ultralytics YOLO wrapper, with optional tiled inference.
 
-Ported from the original prototype's `basketball_tracking_linux/predict_video.py`,
-which splits each frame into overlapping tiles, runs YOLO per tile, and merges results
-with NMS -- necessary because a basketball is a very small object relative to a full
-broadcast-resolution frame. Falls back to single-shot whole-frame inference when the
-frame is smaller than one tile.
+Tiling -- splitting a frame into overlapping tiles, detecting per tile, and merging
+with NMS -- was inherited from the prototype's `predict_video.py` on the reasoning
+that a basketball is tiny relative to a broadcast frame.
+
+**Measured against ground truth, tiling makes ball detection much worse, so it is
+off by default.** On the 478 held-out labeled test images:
+
+    tiled=False, conf>=0.10:  P=0.898  R=0.913  F1=0.906   (37 false positives)
+    tiled=True,  conf>=0.10:  P=0.373  R=0.539  F1=0.441  (325 false positives)
+
+More than half the F1, and ~9x the false positives. The cause appears to be scale
+mismatch: the production detector was trained at imgsz=1280 on whole frames, so a
+640x640 tile presents the ball far larger than anything in training. The model both
+hallucinates balls in tiles and misses real ones. Tiling is also ~10x slower
+(422 vs 43 ms/frame measured).
+
+`tiled=True` is kept because it may genuinely help at resolutions well beyond what
+the detector was trained on (4K+), but that is **unvalidated** -- do not enable it
+without measuring, using `scripts/eval_ball_detector.py`.
 """
 from __future__ import annotations
 
@@ -69,7 +83,7 @@ class TiledYoloDetector:
         overlap: int = 100,
         conf_threshold: float = 0.25,
         nms_threshold: float = 0.5,
-        tiled: bool = True,
+        tiled: bool = False,
     ):
         from ultralytics import YOLO
 
