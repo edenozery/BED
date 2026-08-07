@@ -45,3 +45,5 @@ third_party/
 data/
 models/
 outputs/
+# hand-labeled ground truth lives under data/ (already ignored); keep the dir
+!data/ground_truth/
