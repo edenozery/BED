@@ -64,6 +64,7 @@ def bridge_gaps_with_samurai(
     resolved: Sequence[Optional[Detection]],
     video_path: str,
     max_gap: int = 15,
+    min_samurai_gap: int = 8,
     tracker=None,
     fall_back_to_interpolation: bool = True,
 ) -> List[Optional[Detection]]:
@@ -76,6 +77,13 @@ def bridge_gaps_with_samurai(
         max_gap: longest gap to bridge. Longer runs are left as `None`, on the same
             reasoning as `interpolate_gaps`: they usually mean the ball genuinely
             left the scene, and bridging invents motion that never happened.
+        min_samurai_gap: gaps shorter than this are interpolated instead, because
+            SAMURAI does not measurably beat a straight line over them and costs
+            ~0.8s of setup each. On the labeled clip the two tied for gaps <= 15 and
+            SAMURAI only pulled ahead on a 19-frame gap; on the training clips 61%
+            of gaps are a single frame and 84% are <= 3, so this removes almost all
+            of the cost while keeping the cases where the ball's arc actually
+            diverges from a chord.
         tracker: an existing `SamuraiTracker` to reuse across calls; built on demand
             otherwise. Reuse matters -- checkpoint loading dominates short gaps.
         fall_back_to_interpolation: if SAMURAI fails on a gap (import error, decode
@@ -87,7 +95,13 @@ def bridge_gaps_with_samurai(
         confidence of the detection that seeded them.
     """
     out = list(resolved)
-    gaps = _find_gaps(out, max_gap)
+    all_gaps = _find_gaps(out, max_gap)
+    gaps = [g for g in all_gaps if (g[2] - g[1] + 1) >= min_samurai_gap]
+
+    # short gaps go to interpolation, which is as accurate here and far cheaper
+    if len(gaps) < len(all_gaps):
+        out = interpolate_gaps(out, max_gap=min(min_samurai_gap - 1, max_gap))
+
     if not gaps:
         return out
 

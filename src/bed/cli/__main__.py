@@ -40,9 +40,17 @@ def detect(
 def track(
     detections: Path = typer.Option(..., exists=True, help="Input detections JSONL (or legacy text log)"),
     output: Path = typer.Option(..., help="Output resolved-track JSONL path"),
-    strategy: str = typer.Option("offline_dp", help="bytetrack | offline_dp | windowed_dp"),
+    strategy: str = typer.Option("raw", help="raw | bytetrack | offline_dp | windowed_dp"),
+    fill: str = typer.Option("interp", help="Gap filling: samurai | interp | none (samurai needs --video)"),
+    max_gap: int = typer.Option(25, help="Longest run of missing frames to fill"),
+    video: Optional[Path] = typer.Option(None, help="Source video, required for --fill samurai"),
 ) -> None:
-    """Resolve a single ball trajectory per frame from candidate detections."""
+    """Resolve a single ball trajectory per frame from candidate detections.
+
+    Defaults come from measurement against hand-labeled ground truth: `raw` (no
+    frame-to-frame association) beat all three association strategies. See
+    bed.tracking.pipeline.
+    """
     raw = load_detections(detections)
     if not raw:
         typer.echo("No detections found in input.")
@@ -53,11 +61,14 @@ def track(
     for d in raw:
         by_frame[d.frame].append(d)
 
-    tracker = select_strategy(strategy)
-    resolved = tracker.track(by_frame)
+    from bed.tracking.pipeline import resolve_ball_track
+
+    resolved = resolve_ball_track(by_frame, video_path=str(video) if video else None,
+                                  strategy=strategy, fill=fill, max_gap=max_gap)
     resolved_detections = [d for d in resolved if d is not None]
     write_jsonl(resolved_detections, output)
-    typer.echo(f"Resolved {len(resolved_detections)}/{len(by_frame)} frames using '{strategy}' -> {output}")
+    typer.echo(f"Resolved {len(resolved_detections)}/{len(by_frame)} frames "
+               f"using '{strategy}' + {fill}-fill -> {output}")
 
 
 @app.command("classify-shots")
@@ -65,7 +76,8 @@ def classify_shots(
     video: Path = typer.Option(..., exists=True, help="Input video path"),
     output: Path = typer.Option(..., help="Output shot-windows JSON path"),
     backend: str = typer.Option("resnet_lstm", help="Shot classifier backend (see shot_classification.registry)"),
-    tracking_strategy: str = typer.Option("windowed_dp", help="bytetrack | offline_dp | windowed_dp"),
+    tracking_strategy: str = typer.Option("raw", help="raw | bytetrack | offline_dp | windowed_dp"),
+    fill: str = typer.Option("samurai", help="Gap filling: samurai | interp | none"),
     window_sec: float = typer.Option(6.0, help="Sliding window size in seconds"),
     stride_sec: float = typer.Option(2.0, help="Sliding window stride in seconds"),
     threshold: float = typer.Option(0.5, help="Shot-probability threshold"),
@@ -96,8 +108,10 @@ def classify_shots(
                     c.embedding = clf.embed(frame, c).tolist()
             detections_by_frame.append(candidates)
 
-    tracker = select_strategy(tracking_strategy)
-    resolved = tracker.track(detections_by_frame)
+    from bed.tracking.pipeline import resolve_ball_track
+
+    resolved = resolve_ball_track(detections_by_frame, video_path=str(video),
+                                  strategy=tracking_strategy, fill=fill)
 
     embeddings = [
         np.array(d.embedding, dtype=np.float32) if d is not None and d.embedding is not None else np.zeros(512, dtype=np.float32)
@@ -121,10 +135,11 @@ def track_possession(
     strategy: str = typer.Option(
         "bbox_state_machine", help="Possession strategy: bbox_state_machine | pose_based"
     ),
-    tracking_strategy: str = typer.Option("offline_dp", help="Ball tracking strategy used to resolve the ball"),
+    tracking_strategy: str = typer.Option("raw", help="Ball tracking strategy used to resolve the ball"),
+    fill: str = typer.Option("samurai", help="Gap filling: samurai | interp | none"),
     possession_window: float = typer.Option(0.2, help="Seconds of continuous containment to gain possession"),
     possession_lost_window: float = typer.Option(0.5, help="Seconds of the ball outside to lose possession"),
-    max_gap: int = typer.Option(15, help="Longest run of missing ball frames to fill (0 disables filling)"),
+    max_gap: int = typer.Option(25, help="Longest run of missing ball frames to fill (0 disables filling)"),
     refine: Optional[str] = typer.Option(
         None, help="Refine possessor boxes with SAM masks: sam2_samurai (recommended) | sam1"
     ),
@@ -173,9 +188,10 @@ def track_possession(
             else:
                 pose_by_frame.append([])
 
-    resolved_ball = select_strategy(tracking_strategy).track(ball_by_frame)
-    if max_gap > 0:
-        resolved_ball = interpolate_gaps(resolved_ball, max_gap=max_gap)
+    from bed.tracking.pipeline import resolve_ball_track
+
+    resolved_ball = resolve_ball_track(ball_by_frame, video_path=str(video),
+                                       strategy=tracking_strategy, fill=fill, max_gap=max_gap)
 
     tracker = select_possession(
         strategy,

@@ -66,7 +66,8 @@ def test_bridged_frames_carry_the_tracked_box(monkeypatch, tmp_path):
     monkeypatch.setattr("bed.tracking.samurai_bridge._track_gap",
                         lambda *a, **k: tracker.track(None, None))
 
-    out = bridge_gaps_with_samurai(resolved, str(tmp_path / "v.mp4"), max_gap=5, tracker=tracker)
+    out = bridge_gaps_with_samurai(resolved, str(tmp_path / "v.mp4"), max_gap=5,
+                                   min_samurai_gap=1, tracker=tracker)
 
     assert out[1] is not None and out[1].bbox == (10.0, 20.0, 40.0, 50.0)
     assert out[2] is not None and out[2].bbox == (11.0, 21.0, 41.0, 51.0)
@@ -108,7 +109,8 @@ def test_gap_left_empty_when_fallback_disabled(monkeypatch, tmp_path):
 
     monkeypatch.setattr("bed.tracking.samurai_bridge._track_gap", boom)
     out = bridge_gaps_with_samurai(resolved, str(tmp_path / "v.mp4"), max_gap=5,
-                                   tracker=_FakeTracker(), fall_back_to_interpolation=False)
+                                   min_samurai_gap=1, tracker=_FakeTracker(),
+                                   fall_back_to_interpolation=False)
     assert out[1] is None
 
 
@@ -135,3 +137,36 @@ def test_missing_samurai_dependency_degrades_to_interpolation(monkeypatch, tmp_p
     resolved = [_det(0, x=0.0), None, _det(2, x=100.0)]
     out = bridge_gaps_with_samurai(resolved, str(tmp_path / "v.mp4"), max_gap=5)
     assert out[1] is not None  # interpolated rather than crashing
+
+
+def test_short_gaps_are_interpolated_not_sent_to_samurai(monkeypatch, tmp_path):
+    """SAMURAI does not measurably beat a straight line over a 1-2 frame gap, and
+    costs ~0.8s of setup each. 61% of gaps in the training clips are a single frame,
+    so routing those to interpolation removes most of the cost for no accuracy."""
+    resolved = [_det(0, x=0.0), None, _det(2, x=100.0)]
+    tracker = _FakeTracker({1: (999.0, 999.0, 1029.0, 1029.0)})
+    monkeypatch.setattr("bed.tracking.samurai_bridge._track_gap", lambda *a, **k: tracker.boxes)
+
+    out = bridge_gaps_with_samurai(resolved, str(tmp_path / "v.mp4"), max_gap=25,
+                                   min_samurai_gap=8, tracker=tracker)
+
+    assert tracker.calls == 0                 # SAMURAI never invoked
+    assert out[1] is not None
+    assert 0.0 < out[1].x1 < 100.0            # interpolated, not the tracker's box
+
+
+def test_long_gaps_still_go_to_samurai(monkeypatch, tmp_path):
+    resolved = [_det(0, x=0.0)] + [None] * 10 + [_det(11, x=100.0)]
+    boxes = {i: (500.0, 500.0, 530.0, 530.0) for i in range(1, 11)}
+    calls = {"n": 0}
+
+    def fake_track(*a, **k):
+        calls["n"] += 1
+        return boxes
+
+    monkeypatch.setattr("bed.tracking.samurai_bridge._track_gap", fake_track)
+    out = bridge_gaps_with_samurai(resolved, str(tmp_path / "v.mp4"), max_gap=25,
+                                   min_samurai_gap=8, tracker=_FakeTracker())
+
+    assert calls["n"] == 1                    # a 10-frame gap exceeds the threshold
+    assert out[5].x1 == 500.0                 # filled by the tracker, not interpolated
