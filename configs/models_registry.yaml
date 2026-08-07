@@ -56,32 +56,36 @@ shot_classification:
     v1:
       path: null
       metrics: {val_acc: 0.928, f1: 0.938}
-      metrics_trustworthy: false
+      metrics_trustworthy: unknown
       status: unverified
       notes: >
-        DO NOT TREAT 0.928 AS REAL. It was long cited as the best result in the
-        repo, but investigating in Phase 4 found the number is very likely inflated
-        by train/val leakage:
-          - the original split (create_hoop_centric_features.py) is a plain
-            np.random.shuffle stratified only by class, with no grouping;
-          - the clip set is full of near-duplicates -- 82% of adjacent clip IDs are
-            within 5 of each other (1, 5, 7, 14, 15, 18, 20, 21, 22, ...), i.e.
-            overlapping windows cut from the same plays.
-        Random split + near-duplicate clips means the same play almost certainly
-        appeared in both train and val, and smooth 5-D trajectory features make
-        such duplicates trivially memorizable.
-        Caveat on the caveat: every shot/no-shot number in this file came from a
-        random split, so they are probably all inflated by a similar mechanism --
-        the RANKING between them may survive even though the absolute values don't.
-        Separate deployment concern: this model depends entirely on ball+hoop
-        detection, and the ball resolves in only ~20-35% of frames on real footage,
-        after which carried-forward positions make the features largely fabricated.
-        Architecture and trainer are fully ported (bed.shot_classification.
-        trajectory_lstm, bed.training.train_trajectory_lstm) and the dataset builder
-        is verified end to end -- what is missing is an honest grouped-split
-        retrain, not code. bed.training.common.group_shuffle_split exists for this,
-        but infer_group_id does NOT group these filenames (each clip becomes its own
-        group), so grouping by clip-ID proximity would need adding first.
+        0.928 is unverified -- it has never been reproduced in this codebase -- but
+        it is NOT known to be inflated.
+        An earlier version of this entry asserted the number was "very likely
+        inflated by train/val leakage", reasoning that the original split
+        (create_hoop_centric_features.py) is a plain np.random.shuffle with no
+        grouping, and that 82% of adjacent clip IDs are within 5 of each other and
+        therefore near-duplicate windows of the same play.
+        THAT CLAIM WAS TESTED AND NOT SUPPORTED. A controlled ablation on the
+        ResNet-LSTM (identical data, identical recipe, 3 seeds, only the split
+        changing) found grouping made no measurable difference:
+          seed 0: random 0.8808 / grouped 0.8932
+          seed 1: random 0.9026 / grouped 0.9196
+          seed 2: random 0.9113 / grouped 0.8936
+          mean:   random 0.8983 / grouped 0.9021  (delta -0.004, sign flips)
+        Seed-to-seed variance (~0.015) dwarfs the split effect. The error was
+        inferring visual near-duplication from ID adjacency alone: sequential IDs
+        appear to be consecutive distinct events, not overlapping windows of one.
+        Caveat on the refutation: this tested the ResNet-LSTM on frozen 512-D
+        embeddings. The trajectory-LSTM's smooth 5-D features are a different case
+        and the split effect there remains genuinely untested -- but there is now no
+        positive evidence for leakage anywhere in this dataset.
+        Separate, still-valid deployment concern: this model depends entirely on
+        ball+hoop detection, and the ball resolves in only ~20-35% of frames on real
+        footage, after which carried-forward positions make the features largely
+        fabricated.
+        Architecture, trainer and dataset builder are all ported and verified end to
+        end; what is missing is a reproduction run, not code.
   vit_temporal:
     latest: v1
     v1:

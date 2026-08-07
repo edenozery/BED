@@ -72,18 +72,11 @@ without checking the phase plan below first.
   - **Not done, deliberately:** no backend has been trained to convergence. Every
     accuracy in `configs/models_registry.yaml` is still the prototype's, not
     reproduced here.
-  - **Important finding — the "best model in the repo" is probably not real.**
-    The trajectory-LSTM's much-cited val_acc 0.928 came from a plain
-    `np.random.shuffle` split stratified only by class, with no grouping, over a
-    clip set where 82% of adjacent clip IDs are within 5 of each other (i.e.
-    overlapping windows from the same plays). Same play in train and val, smooth
-    low-dimensional features, trivially memorizable → almost certainly inflated.
-    All the shot/no-shot numbers share this flaw, so their *ranking* may survive
-    even if the absolute values don't. Full reasoning is recorded in the registry
-    entry. Decision taken: keep the already-wired ResNet-LSTM rather than chase
-    that number; an honest grouped-split retrain is the experiment worth running
-    if this is revisited, and it would need clip-ID-proximity grouping added
-    (`infer_group_id` does not group these filenames).
+  - **A leakage hypothesis was raised here and later refuted — read the retraining
+    section below before repeating it.** The claim was that the prototype's
+    shot/no-shot numbers were inflated because splits were ungrouped and 82% of
+    adjacent clip IDs are within 5 of each other. A controlled ablation found no
+    measurable split effect. Don't re-derive the claim from the ID statistic alone.
   - The dataset builder itself is verified end to end on a 12-clip trial (raw
     clips → detection → features → training → checkpoint, via the CLI) at
     **6.75 s/clip**, so a full 3441-clip rebuild is roughly **6.5 hours**.
@@ -144,36 +137,58 @@ decisions.
   earlier attempt to match old prototype pins caused a dependency conflict with the
   already-installed torch/ultralytics stack — resolved by dropping the upper bound).
 
-## Retraining the shot classifier honestly (in progress)
+## Retraining the shot classifier: what the data actually said
 
-The prototype's shot/no-shot accuracies are not trustworthy (see the Phase 4 note
-and the `trajectory_lstm` registry entry). The machinery for an honest retrain of
-the ResNet-LSTM now exists:
+The ResNet-LSTM has now been retrained here from cached embeddings over all 3440
+clips. Two results, one of which corrects a claim made earlier in this file.
 
-- **`bed.training.common.group_by_id_proximity` is the load-bearing piece.** Clip
-  filenames (`10034_cropped`) carry no play identifier, so `infer_group_id` returns
-  3369 groups for 3441 clips — grouping in name only, which is how near-duplicate
-  windows of one play ended up on both sides of the split. Clustering by clip-ID
-  proximity (gap ≤ 5) gives 1206 real groups. It is namespaced by class directory
-  because 72 IDs appear in **both** `shot/` and `no_shot/`, so a bare ID is
-  ambiguous. It cannot catch a shot clip and a no_shot clip that were temporally
-  adjacent in the source footage — same-play duplicates share a label, so they
-  share a directory, which is the case that matters.
-- **`bed build-dataset shot-embeddings`** caches ball-crop ResNet features once
-  (~6.5 h at ~6.2 s/clip, resumable — cached clips are skipped). Training then
-  touches no video and runs no CNN, so a run takes seconds and random search is
-  practical. Uses **stock ImageNet** weights, not the deployed checkpoint's ResNet,
-  which would seed a "fresh" retrain with weights fitted on the same leaky data.
+**1. Clip leakage: hypothesis raised, tested, and NOT supported.**
+
+The claim was that the prototype's shot/no-shot accuracies were inflated because
+its splits were ungrouped while the clip set is full of near-duplicates — 82% of
+adjacent clip IDs are within 5 of each other. A controlled ablation (identical
+data, identical recipe, 3 seeds, only the split changing) found no measurable
+effect:
+
+| seed | random split | grouped split | delta |
+|---|---|---|---|
+| 0 | 0.8808 | 0.8932 | −0.0124 |
+| 1 | 0.9026 | 0.9196 | −0.0170 |
+| 2 | 0.9113 | 0.8936 | +0.0178 |
+| **mean** | **0.8983** | **0.9021** | **−0.0039** |
+
+The mean difference is ~0.4 points, the sign flips across seeds, and seed variance
+(~1.5 points) dwarfs it. The reasoning error was inferring *visual* near-duplication
+from *ID adjacency* alone — sequential IDs appear to be consecutive distinct events,
+not overlapping windows of one event. Don't re-derive the claim from that statistic.
+
+Caveat on the refutation: this tested the ResNet-LSTM on frozen 512-D embeddings.
+The trajectory-LSTM's smooth 5-D features are a different case and remain untested.
+But there is now no positive evidence of leakage anywhere in this dataset.
+
+**2. The retrained model scores ~0.90.** The prototype's own architecture
+(hidden_dim=128, num_layers=4, pooling=last) reaches **0.8972** here, versus the
+0.8537 recorded for its shipped checkpoint. That is *not* a like-for-like
+comparison — this recipe trains only the LSTM head on frozen cached ImageNet
+embeddings, and the prototype's checkpoint came from a pipeline and clip set that
+can't be fully reconstructed — so treat ~0.90 as "what this codebase produces",
+not as "we beat the prototype by 4 points".
+
+Tooling notes:
+
+- `group_by_id_proximity` is kept as the default split despite the null result: it
+  costs nothing, and it's the more conservative choice for datasets or models where
+  duplication *would* matter. `infer_group_id` is a no-op on these filenames (3369
+  groups from 3441 clips), which is why it exists at all.
+- `bed build-dataset shot-embeddings` caches ball-crop ResNet features once
+  (~6.4 h measured, resumable — cached clips are skipped), so training touches no
+  video and runs no CNN. That's what makes a trial take ~1 minute and search
+  practical. Uses stock ImageNet weights rather than the deployed checkpoint's
+  ResNet, so a fresh run isn't seeded from the model it's being compared against.
   The backbone is frozen, so this cannot reproduce the prototype's
-  freeze-then-unfreeze schedule — a deliberate trade for cheap search.
-- **`bed tune`** runs random search (not grid: with 8 hyperparameters a grid spends
-  most of its budget varying dimensions the model doesn't care about). Every trial
-  uses the same grouped split — tuning on a leaky one would select whichever config
-  memorizes duplicates best, which is worse than not tuning.
-
-**Expect the honest number to be lower than the prototype's 0.854.** That would be
-the correct result, not a regression: it would mean the old figure was partly
-measuring memorization. Record whatever it actually is.
+  freeze-then-unfreeze schedule — a deliberate trade for cheap search, and a real
+  confound when comparing against its numbers.
+- `bed tune` runs random search over 8 hyperparameters.
 
 ## Conventions established so far
 

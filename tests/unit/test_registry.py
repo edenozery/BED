@@ -20,15 +20,23 @@ def test_unknown_entry_raises_keyerror():
         ModelRegistry().get("detection", "does_not_exist")
 
 
-def test_trajectory_lstm_metrics_are_flagged_untrustworthy():
-    """Its 0.928 came from an ungrouped split over a clip set full of overlapping
-    windows from the same plays, so it is very likely inflated by leakage. The
-    number stays recorded for history, but must not read as a trustworthy result."""
+def test_trajectory_lstm_metrics_are_unverified_but_not_claimed_inflated():
+    """Its 0.928 has never been reproduced here, so it is `unverified`.
+
+    It is deliberately NOT flagged as inflated: the leakage hypothesis that once
+    justified that label was tested on the ResNet-LSTM (random vs grouped split,
+    identical recipe, 3 seeds) and found to make no measurable difference. This test
+    guards against the claim being quietly reinstated from the ID-adjacency
+    statistic alone.
+    """
     entry = ModelRegistry().get("shot_classification", "trajectory_lstm")
 
     assert entry.metrics["val_acc"] == pytest.approx(0.928)  # still recorded
     assert entry.status == "unverified"
-    assert entry.data["metrics_trustworthy"] is False
+    assert entry.data["metrics_trustworthy"] == "unknown"
+    notes = entry.data["notes"]
+    assert "NOT known to be inflated" in notes
+    assert "NOT SUPPORTED" in notes  # the ablation result, recorded in full
 
 
 def test_production_shot_classifier_is_the_one_actually_wired_in():

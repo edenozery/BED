@@ -115,12 +115,18 @@ bed tune --cache-dir data/processed/shot_embeddings \
          --output-dir outputs/hpo --trials 30
 ```
 
-The split is grouped by clip-ID proximity, because this dataset is full of
-overlapping windows cut from the same play — 82% of adjacent clip IDs are within 5
-of each other. A random split lets those near-duplicates straddle train and val,
-which inflates accuracy; tuning on such a split is worse still, since it selects
-whichever configuration memorizes duplicates best. Expect honestly-split numbers to
-come in **below** the prototype's reported figures.
+The split is grouped by clip-ID proximity. This was originally added on the theory
+that the dataset's many near-adjacent clip IDs meant overlapping windows of the same
+play, which a random split would leak across train and val. **A controlled ablation
+found no measurable effect** (mean difference 0.4 points across 3 seeds, sign
+flipping, well inside seed noise) — see `CLAUDE.md` for the numbers. Grouping is
+kept as the default because it costs nothing and is the safer choice, not because
+it demonstrably helps here.
+
+The retrained ResNet-LSTM reaches **~0.90** val accuracy on this data. Note this is
+not directly comparable to the prototype's 0.8537: training here uses a frozen
+ImageNet backbone over cached embeddings, while the prototype's checkpoint came from
+a pipeline that can't be fully reconstructed.
 
 ## Which models are "the" models
 
