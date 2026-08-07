@@ -166,13 +166,34 @@ Caveat on the refutation: this tested the ResNet-LSTM on frozen 512-D embeddings
 The trajectory-LSTM's smooth 5-D features are a different case and remain untested.
 But there is now no positive evidence of leakage anywhere in this dataset.
 
-**2. The retrained model scores ~0.90.** The prototype's own architecture
-(hidden_dim=128, num_layers=4, pooling=last) reaches **0.8972** here, versus the
-0.8537 recorded for its shipped checkpoint. That is *not* a like-for-like
-comparison — this recipe trains only the LSTM head on frozen cached ImageNet
-embeddings, and the prototype's checkpoint came from a pipeline and clip set that
-can't be fully reconstructed — so treat ~0.90 as "what this codebase produces",
-not as "we beat the prototype by 4 points".
+**2. The retrained model scores ~0.90, and hyperparameter search did not improve
+on it.** The prototype's own architecture reaches **0.8962 ± 0.006** (3 seeds).
+That is *not* like-for-like against its shipped checkpoint's 0.8537 — this recipe
+trains only the LSTM head on frozen cached ImageNet embeddings, and the prototype's
+checkpoint came from a pipeline and clip set that can't be reconstructed — so read
+~0.90 as "what this codebase produces", not "we beat the prototype".
+
+A 30-trial random search (all 30 succeeded) produced a best single trial of 0.9139,
+which looked like a ~1.7-point win. Re-run across 3 seeds it averaged
+**0.9006 ± 0.012** against the baseline's **0.8962 ± 0.006** — a 0.4-point gap well
+inside the noise. **The 0.9139 was a lucky seed, not a better configuration.**
+
+Search marginals are worth a glance but not trust: 1-layer averaged 0.901 vs
+4-layer 0.775, lower LR beat higher, smaller hidden_dim beat larger — yet the
+winning config used `hidden_dim=256` and `pooling=max`, the *worst* settings by
+marginal mean. Random search varies everything at once, so marginals are confounded
+by bad pairings (several trials diverged, worst 0.5903).
+
+**Implication worth acting on:** this model sits at ~0.90 regardless of split and
+regardless of head hyperparameters. The LSTM head is not the bottleneck. Remaining
+levers are unfreezing the ResNet (untested — caching embeddings precludes
+fine-tuning, and this is the one confound against the prototype's numbers), better
+ball detection feeding the crops, or more data.
+
+**Method note for future work here:** both times a promising effect showed up in a
+single run (leakage, then the HPO win), a 3-seed re-run erased it. Seed noise on
+this dataset is ~1.5 points. Don't report a difference smaller than that without
+multiple seeds.
 
 Tooling notes:
 

@@ -50,7 +50,24 @@ shot_classification:
       arch: resnet18_bilstm
       metrics: {val_acc: 0.8537}
       status: production
-      notes: "Ported to bed.shot_classification.resnet_lstm in Phase 2. Config: hidden_dim=128, num_layers=4, pooling=last."
+      notes: >
+        The prototype's shipped checkpoint (hidden_dim=128, num_layers=4,
+        pooling=last), ported in Phase 2. Its 0.8537 is the prototype's own figure.
+        REPRODUCED HERE at 0.8962 +/- 0.006 (3 seeds) training only the LSTM head on
+        frozen cached ImageNet embeddings over all 3440 clips. Not like-for-like --
+        the prototype's checkpoint came from a pipeline and clip set that can't be
+        fully reconstructed -- so read ~0.90 as "what this codebase produces", not
+        as beating the prototype.
+        A 30-trial random search over hidden_dim/layers/dropout/pooling/lr/
+        weight_decay/batch_size/label_smoothing did NOT beat it. Its best single
+        trial hit 0.9139, but re-run across 3 seeds that config averaged 0.9006
+        +/- 0.012 vs this architecture's 0.8962 +/- 0.006 -- a 0.4-point gap inside
+        the noise. The 0.9139 was a lucky seed, not a better configuration.
+        Implication: the LSTM head's hyperparameters are not the bottleneck. This
+        model sits at ~0.90 regardless of split (see trajectory_lstm notes) and
+        regardless of head configuration. Remaining levers are unfreezing the
+        ResNet (untested here -- caching embeddings precludes fine-tuning), better
+        ball detection feeding the crops, or more data.
   trajectory_lstm:
     latest: v1
     v1:
