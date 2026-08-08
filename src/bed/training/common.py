@@ -277,11 +277,22 @@ def fit(
         val_dataset, batch_size=config.batch_size, shuffle=False, num_workers=config.num_workers
     )
 
-    optimizer = torch.optim.AdamW(
-        [p for p in model.parameters() if p.requires_grad],
-        lr=config.lr,
-        weight_decay=config.weight_decay,
-    )
+    def build_optimizer(lr: float) -> torch.optim.Optimizer:
+        """Honour a model's own parameter grouping when it defines one.
+
+        Fine-tuning wants a lower learning rate on a pretrained backbone than on a
+        freshly-initialised head; a model exposes that by implementing
+        `param_groups(lr, weight_decay)`. Everything else gets one flat group.
+        """
+        grouper = getattr(model, "param_groups", None)
+        if callable(grouper):
+            groups = grouper(lr, config.weight_decay)
+        else:
+            groups = [{"params": [p for p in model.parameters() if p.requires_grad],
+                       "lr": lr, "weight_decay": config.weight_decay}]
+        return torch.optim.AdamW(groups, lr=lr, weight_decay=config.weight_decay)
+
+    optimizer = build_optimizer(config.lr)
     scheduler = ReduceLROnPlateau(optimizer, mode="min", patience=config.scheduler_patience)
 
     history: List[Dict[str, Any]] = []
@@ -301,11 +312,7 @@ def fit(
             on_epoch_end(epoch, model)
             # a freeze/unfreeze hook can change which params require grad, so the
             # optimizer must be rebuilt to pick up newly-trainable tensors
-            optimizer = torch.optim.AdamW(
-                [p for p in model.parameters() if p.requires_grad],
-                lr=optimizer.param_groups[0]["lr"],
-                weight_decay=config.weight_decay,
-            )
+            optimizer = build_optimizer(optimizer.param_groups[0]["lr"])
 
         started = time.time()
         train_loss, train_acc = run_epoch(model, train_loader, device, config.label_smoothing, optimizer)

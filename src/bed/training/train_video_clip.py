@@ -53,6 +53,8 @@ def train_video_clip_model(
     config: Optional[TrainingConfig] = None,
     num_frames: int = 32,
     resize: Optional[int] = None,
+    class_dirs=None,
+    group_max_gap: int = 5,
     device: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Fit `arch` on `data_root/{made,missed}/*.mp4`.
@@ -70,14 +72,19 @@ def train_video_clip_model(
     config = config or TrainingConfig(epochs=40, batch_size=4, lr=1e-4)
     resize = default_resize(arch) if resize is None else resize
 
-    items = discover_labeled_clips(Path(data_root))
+    items = discover_labeled_clips(Path(data_root), **({"class_dirs": class_dirs} if class_dirs else {}))
     if not items:
         raise FileNotFoundError(
             f"No clips found under {data_root}. Expected 'made/' and 'missed/' subdirectories "
             "of video files (e.g. datasets/shot_vs_noshot_clips/shot_made_small_rim_centric)."
         )
 
-    groups = [infer_group_id(path) for path, _ in items]
+    # clip-ID proximity, not infer_group_id: these filenames carry no play
+    # identifier, so infer_group_id yields one group per clip and the "grouped"
+    # split silently degenerates into a random one
+    from bed.training.common import group_by_id_proximity
+
+    groups = group_by_id_proximity([path for path, _ in items], max_gap=group_max_gap)
     train_items, val_items = group_shuffle_split(items, groups, config.val_split, seed=config.seed)
 
     n_pos = sum(1 for _, label in items if label == 1)
