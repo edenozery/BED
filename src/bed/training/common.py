@@ -211,16 +211,20 @@ def set_seed(seed: int) -> None:
 
 
 def _step(model, batch, device, label_smoothing: float, train: bool, optimizer=None):
+    from bed.training.augment import soft_target_cross_entropy
+
     x, y = batch
     x, y = x.to(device), y.to(device)
     logits = model(x)
-    loss = F.cross_entropy(logits, y, label_smoothing=label_smoothing)
+    # y may be class indices or mixup's soft targets; the loss handles both
+    loss = soft_target_cross_entropy(logits, y, label_smoothing=label_smoothing)
     if train:
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
-    correct = (logits.argmax(dim=1) == y).sum().item()
-    return loss.item() * y.size(0), correct, y.size(0)
+    hard = y.argmax(dim=1) if y.ndim > 1 else y
+    correct = (logits.argmax(dim=1) == hard).sum().item()
+    return loss.item() * hard.size(0), correct, hard.size(0)
 
 
 def run_epoch(model, loader, device, label_smoothing: float, optimizer=None) -> Tuple[float, float]:
@@ -250,6 +254,7 @@ def fit(
     output_dir: Path,
     device: Optional[str] = None,
     on_epoch_end: Optional[Callable[[int, torch.nn.Module], None]] = None,
+    collate_fn=None,
 ) -> Dict[str, Any]:
     """Train `model`, checkpointing the best-validation-accuracy weights.
 
@@ -270,8 +275,11 @@ def fit(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     model.to(device)
+    # collate_fn applies to training only: mixup creates blended targets, which is a
+    # regulariser, not something validation should ever see
     train_loader = DataLoader(
-        train_dataset, batch_size=config.batch_size, shuffle=True, num_workers=config.num_workers
+        train_dataset, batch_size=config.batch_size, shuffle=True,
+        num_workers=config.num_workers, collate_fn=collate_fn,
     )
     val_loader = DataLoader(
         val_dataset, batch_size=config.batch_size, shuffle=False, num_workers=config.num_workers
