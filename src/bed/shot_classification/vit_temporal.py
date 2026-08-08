@@ -29,28 +29,55 @@ from bed.shot_classification.base import ShotResult
 
 
 class TemporalAttnPool(nn.Module):
-    """Learned-query attention pooling over time; also returns per-frame weights."""
+    """Learned-query multi-head attention pooling over time.
+
+    Collapses a (B, T, D) sequence to one clip vector, and reports how much weight
+    each frame received -- which says *when* in the clip the model thinks the shot
+    happens, not just whether one occurred.
+
+    The attention is written out by hand rather than using `nn.MultiheadAttention`.
+    That module's **backward** pass crashes on MPS whenever the query has length 1
+    (`MPSNDArray ... buffer is not large enough. Must be 1536 bytes`, which is
+    exactly B x 1 x D x 4 -- the query gradient). Forward is fine, so it only
+    surfaces once training starts, and it happens however the query is built:
+    `expand`, `repeat` and a plain parameter all fail. The maths here is the
+    standard scaled dot-product attention the module would run anyway.
+    """
 
     def __init__(self, d_model: int, n_heads: int = 8, dropout: float = 0.1):
         super().__init__()
-        self.query = nn.Parameter(torch.zeros(1, 1, d_model))
+        if d_model % n_heads:
+            raise ValueError(f"d_model {d_model} must be divisible by n_heads {n_heads}")
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+
+        self.query = nn.Parameter(torch.zeros(1, n_heads, 1, self.head_dim))
         nn.init.trunc_normal_(self.query, std=0.02)
-        self.mha = nn.MultiheadAttention(
-            embed_dim=d_model, num_heads=n_heads, dropout=dropout, batch_first=True
-        )
+
+        self.key_proj = nn.Linear(d_model, d_model)
+        self.value_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.dropout = nn.Dropout(dropout)
         self.norm = nn.LayerNorm(d_model)
 
-    def forward(self, h: torch.Tensor, key_padding_mask=None) -> Tuple[torch.Tensor, torch.Tensor]:
-        b, _, d = h.shape
-        attn_out, attn_w = self.mha(
-            query=self.query.expand(b, 1, d),
-            key=h,
-            value=h,
-            key_padding_mask=key_padding_mask,
-            need_weights=True,
-            average_attn_weights=False,
-        )
-        return self.norm(attn_out.squeeze(1)), attn_w.mean(dim=1).squeeze(1)
+    def forward(self, h: torch.Tensor, key_padding_mask=None, need_weights: bool = True):
+        """(B, T, D) -> (clip_vector (B, D), frame_weights (B, T) or None)."""
+        b, t, _ = h.shape
+
+        k = self.key_proj(h).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.value_proj(h).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
+
+        scores = (self.query * k).sum(dim=-1) / (self.head_dim ** 0.5)   # (B, heads, T)
+        if key_padding_mask is not None:
+            scores = scores.masked_fill(key_padding_mask.unsqueeze(1), float("-inf"))
+        weights = torch.softmax(scores, dim=-1)
+
+        pooled = (self.dropout(weights).unsqueeze(-1) * v).sum(dim=2)     # (B, heads, head_dim)
+        clip_vec = self.out_proj(pooled.reshape(b, self.d_model))
+
+        frame_weights = weights.mean(dim=1) if need_weights else None
+        return self.norm(clip_vec), frame_weights
 
 
 class _ViTTemporalBase(nn.Module):
