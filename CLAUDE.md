@@ -264,6 +264,36 @@ settled.
 Median localization error is ~0px across the board and should be ignored — it is an
 artifact of most labels being accepted detector output.
 
+## Better ball tracking did NOT improve shot classification
+
+Worth knowing before investing further in tracking for the sake of the shot model.
+
+Ball tracking was taken from 0.805 to 0.951 accuracy on hand-labeled frames (raw
+detections -> raw + SAMURAI gap-bridging). The full 3441-clip dataset was then
+rebuilt through detect -> track -> embed so the classifier would see crops centred
+on tracked ball positions instead of frame centres. Retraining ResNet-LSTM on old
+vs new embeddings, identical config, 3 seeds each:
+
+    old embeddings (raw detections, no gap-fill)   0.8981 +/- 0.008
+    new embeddings (raw + SAMURAI tracking)        0.8942 +/- 0.002
+
+No improvement -- 0.4 points worse, inside the noise.
+
+**The likely reason is the crop size.** `crop_ball_context` uses
+`side = min(h, w) // 2`, i.e. a 360x360 region of a 1280x720 clip: 14% of the frame,
+in which a ~32px ball occupies 0.8%. Shifting that window by a few dozen pixels
+barely changes what the ResNet sees, so ball position is nearly irrelevant to it.
+That crop was inherited from the prototype and preserved deliberately to stay
+compatible with its checkpoint -- but a model trained here is not bound by it.
+
+The untested follow-up: a much tighter crop would make ball position matter, and
+might only work *with* accurate tracking. Re-running `embed` with a smaller crop
+plus a retrain is ~30 minutes, since detection and tracking are already cached.
+
+Tracking accuracy is still worth having for **possession**, where the ball's
+position relative to a player's box is the entire signal and a 30px error is the
+difference between two players.
+
 ## Conventions established so far
 
 - **Pluggable-backend interfaces** wherever the original prototype had multiple
