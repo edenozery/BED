@@ -330,6 +330,16 @@ lr 1e-4 alone: +0.004. Together: **+0.0079, 5/5 seeds** (0.9047 -> 0.9126). A
 one-factor-at-a-time sweep structurally cannot find that, which is exactly why the
 16-trial search concluded "nothing works".
 
+**Ensembling does not help either.** Averaging ViT and SlowFast probabilities gives
+0.9250 against SlowFast's 0.9265 -- worse, on 1/3 seeds. They agree on ~94% of clips,
+so there is too little diversity to exploit, and on the 6% where they differ the
+weaker model drags the average down.
+
+**Production model: SlowFast, 0.9265** (`configs/models_registry.yaml` ->
+shot_classification.slowfast.v2_shot). Requires `PYTORCH_ENABLE_MPS_FALLBACK=1` on
+Apple Silicon: `aten::max_pool3d_with_indices` has no MPS kernel, so it runs on CPU
+at ~11 min/epoch.
+
 **The overfitting diagnosis was wrong.** Every model reaches train ~1.000 at val
 ~0.92, and the natural inference -- memorisation, so regularise -- does not hold:
 augmentation and every other regulariser did nothing. The frozen features simply do
