@@ -294,6 +294,48 @@ Tracking accuracy is still worth having for **possession**, where the ball's
 position relative to a player's box is the entire signal and a 30px error is the
 difference between two players.
 
+## Shot classification: what actually moved the number
+
+Three architectures on identical 560px ball-centered crops, identical clip-ID
+grouped split, same seeds. Compare **paired per seed** -- split variance (sd ~0.010)
+is larger than most real effects here (~0.003 variance), and an unpaired view hid a
+genuine 1.5-point result earlier.
+
+| model | mean | backbone |
+|---|---|---|
+| **SlowFast** | **0.9265** | end-to-end |
+| ViT-temporal, tuned | 0.9126 | frozen |
+| ViT-temporal, baseline | 0.9047 | frozen |
+| ResNet-LSTM | 0.8917 | frozen |
+
+Paired: SlowFast > ViT by +0.020 (3/3 seeds, t=3.5); ViT > ResNet-LSTM by +0.015
+(3/3, t=8.7).
+
+**SlowFast's win is architectural, not capacity.** The obvious objection was that it
+trains end-to-end while the others use frozen backbones. Tested directly: fine-tuning
+the ViT's last 4 blocks (1.78M params, 2-epoch head warmup, backbone LR/10) moved it
++0.0015 -- nothing. Giving ViT trainable parameters did not close the gap, so what
+SlowFast has is 3D convolution over time, not more weights.
+
+**Nothing else helped, across 32 trials.** A 16-configuration search run on two
+backbones found no significant effect from augmentation (temporal crop, frame
+dropout, feature noise, mixup), label smoothing, weight decay, dropout, layer count,
+head count, learning rate or batch size. A 4x larger frozen backbone (vit_small,
+22M vs vit_tiny 5.7M) gave +0.003 (t=1.3, noise). The two backbones' leaderboards
+even *disagreed* on which config was best, which is the signature of ranking noise --
+reading the leaderboard alone would have produced a confident wrong answer.
+
+**The one real gain came from an interaction.** Label smoothing 0.1 alone: +0.002.
+lr 1e-4 alone: +0.004. Together: **+0.0079, 5/5 seeds** (0.9047 -> 0.9126). A
+one-factor-at-a-time sweep structurally cannot find that, which is exactly why the
+16-trial search concluded "nothing works".
+
+**The overfitting diagnosis was wrong.** Every model reaches train ~1.000 at val
+~0.92, and the natural inference -- memorisation, so regularise -- does not hold:
+augmentation and every other regulariser did nothing. The frozen features simply do
+not contain more extractable signal, so constraining the head cannot surface any.
+Overfitting was a symptom, not the bottleneck.
+
 ## Conventions established so far
 
 - **Pluggable-backend interfaces** wherever the original prototype had multiple
