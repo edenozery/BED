@@ -98,11 +98,20 @@ class TemporalTransformerHead(nn.Module):
         return self.head(clip_vec)
 
 
-def load_feature_cache(cache_dir: Path):
+def load_feature_cache(cache_dir: Path, labels_file: str = "labels.csv"):
+    """Load a cached feature set and its labels.
+
+    `labels_file` selects which label column to read. The shot/no-shot caches under
+    `data/processed/` cover exactly the made/missed clip pool, so
+    `bed.data_prep.made_missed` writes a second `labels_made_missed.csv` beside the
+    original rather than overwriting it -- the same cache then serves both tasks.
+    """
     cache_dir = Path(cache_dir)
-    rows = (cache_dir / "labels.csv").read_text().splitlines()[1:]
+    rows = (cache_dir / labels_file).read_text().splitlines()[1:]
     features, labels, paths = [], [], []
     for row in rows:
+        if not row.strip():
+            continue
         dirname, stem, label = row.split(",")
         path = cache_dir / dirname / f"{stem}.npy"
         if not path.exists():
@@ -126,10 +135,11 @@ def train_vit_temporal(
     group_max_gap: int = 5,
     device: Optional[str] = None,
     verbose: bool = True,
+    labels_file: str = "labels.csv",
 ) -> Dict[str, Any]:
     config = config or TrainingConfig(epochs=30, batch_size=32, lr=1e-4)
 
-    features, labels, paths = load_feature_cache(Path(cache_dir))
+    features, labels, paths = load_feature_cache(Path(cache_dir), labels_file=labels_file)
     feature_dim = features.shape[-1]
 
     groups = group_by_id_proximity(paths, max_gap=group_max_gap)

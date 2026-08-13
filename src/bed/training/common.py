@@ -69,7 +69,9 @@ def infer_group_id(path: Path, mode: str = "auto", regex: Optional[str] = None) 
     return s or stem
 
 
-def group_by_id_proximity(paths: Sequence[Path], max_gap: int = 5) -> List[str]:
+def group_by_id_proximity(
+    paths: Sequence[Path], max_gap: int = 5, namespace_by_dir: bool = True
+) -> List[str]:
     """Group clips by numeric-ID proximity, namespaced by their parent directory.
 
     The shot/no-shot clip set is full of near-duplicates: 82% of adjacent clip IDs
@@ -88,6 +90,11 @@ def group_by_id_proximity(paths: Sequence[Path], max_gap: int = 5) -> List[str]:
     be temporally adjacent in the source footage; it catches same-play duplicates,
     which share a label and therefore a directory.
 
+    Set `namespace_by_dir=False` for the **made/missed** pool, where the opposite is
+    true: made and missed share one global ID space (zero stem overlap) and 88% of made
+    clips have a missed clip within 5 IDs -- typically a miss and the putback seconds
+    later. Grouping on the union axis keeps that possession on one side of the split.
+
     Returns a group id per input path, in the input order.
     """
     leading_digits = re.compile(r"^(\d+)")
@@ -95,13 +102,14 @@ def group_by_id_proximity(paths: Sequence[Path], max_gap: int = 5) -> List[str]:
     by_directory: Dict[str, List[Tuple[int, int]]] = {}
     ungrouped: Dict[int, str] = {}
     for position, path in enumerate(paths):
+        namespace = Path(path).parent.name if namespace_by_dir else ""
         match = leading_digits.match(Path(path).stem)
         if match is None:
             # no numeric id to cluster on -- fall back to a unique group so the clip
             # is never silently merged with an unrelated one
-            ungrouped[position] = f"{Path(path).parent.name}:{Path(path).stem}"
+            ungrouped[position] = f"{namespace}:{Path(path).stem}"
             continue
-        by_directory.setdefault(Path(path).parent.name, []).append((int(match.group(1)), position))
+        by_directory.setdefault(namespace, []).append((int(match.group(1)), position))
 
     groups: List[Optional[str]] = [None] * len(paths)
     for directory, entries in by_directory.items():
@@ -158,6 +166,61 @@ def group_shuffle_split(
         return train, val
 
 
+def stratified_group_split(
+    items: Sequence[Any],
+    groups: Sequence[str],
+    strata: Sequence[Any],
+    val_fraction: float,
+    seed: int = 42,
+) -> Tuple[List[Any], List[Any]]:
+    """Group-respecting split that also matches the composition of `strata`.
+
+    `group_shuffle_split` keeps groups whole but lets composition drift, which matters
+    on the made/missed pool for two reasons: it is 63/37 imbalanced, so an unlucky split
+    shifts prevalence and moves accuracy without any model change; and it carries a
+    clip-ID-region confound, so the held-out set must span both regions or the confound
+    detector is blind.
+
+    Pass `strata=list(zip(labels, regions))` to balance both at once. Each group is
+    assigned the stratum of its majority item, then groups are held out per stratum, so
+    every stratum contributes about `val_fraction` of its items.
+    """
+    if not 0.0 < val_fraction < 1.0:
+        raise ValueError(f"val_fraction must be in (0, 1), got {val_fraction}")
+    if not (len(items) == len(groups) == len(strata)):
+        raise ValueError("items, groups and strata must be the same length")
+
+    members: Dict[str, List[int]] = {}
+    for index, group in enumerate(groups):
+        members.setdefault(group, []).append(index)
+
+    # one stratum per group: the most common stratum among its members
+    by_stratum: Dict[Any, List[str]] = {}
+    for group, indices in members.items():
+        counts: Dict[Any, int] = {}
+        for i in indices:
+            counts[strata[i]] = counts.get(strata[i], 0) + 1
+        majority = max(sorted(counts, key=repr), key=lambda s: counts[s])
+        by_stratum.setdefault(majority, []).append(group)
+
+    rng = random.Random(seed)
+    val_groups: set = set()
+    for stratum in sorted(by_stratum, key=repr):
+        stratum_groups = sorted(by_stratum[stratum])
+        rng.shuffle(stratum_groups)
+        target = val_fraction * sum(len(members[g]) for g in stratum_groups)
+        taken = 0
+        for group in stratum_groups:
+            if taken >= target:
+                break
+            val_groups.add(group)
+            taken += len(members[group])
+
+    train = [it for it, g in zip(items, groups) if g not in val_groups]
+    val = [it for it, g in zip(items, groups) if g in val_groups]
+    return train, val
+
+
 # ---------------------------------------------------------------------------
 # Config / metrics
 # ---------------------------------------------------------------------------
@@ -175,6 +238,9 @@ class TrainingConfig:
     num_workers: int = 0
     early_stopping_patience: Optional[int] = None
     scheduler_patience: int = 3
+    #: which validation metric selects the checkpoint: "val_acc" (default, unchanged
+    #: for every existing caller) or "val_auc" for imbalanced tasks
+    monitor: str = "val_acc"
     #: extra fields recorded verbatim into the checkpoint's `config` (architecture
     #: hyperparameters the inference backend needs to rebuild the model)
     model_config: Dict[str, Any] = field(default_factory=dict)
@@ -189,12 +255,17 @@ class EpochMetrics:
     val_acc: float
     lr: float
     seconds: float
+    #: threshold-free and prevalence-independent; the selection metric for imbalanced
+    #: tasks (the made/missed pool is 63/37, where val_acc is a poor criterion)
+    val_auc: float = float("nan")
+    val_balanced_acc: float = float("nan")
 
     def format(self) -> str:
+        auc = "" if np.isnan(self.val_auc) else f" auc {self.val_auc:.3f}"
         return (
             f"epoch {self.epoch:>3} | "
             f"train {self.train_loss:.4f}/{self.train_acc:.3f} | "
-            f"val {self.val_loss:.4f}/{self.val_acc:.3f} | "
+            f"val {self.val_loss:.4f}/{self.val_acc:.3f}{auc} | "
             f"lr {self.lr:.2e} | {self.seconds:.0f}s"
         )
 
@@ -224,26 +295,41 @@ def _step(model, batch, device, label_smoothing: float, train: bool, optimizer=N
         optimizer.step()
     hard = y.argmax(dim=1) if y.ndim > 1 else y
     correct = (logits.argmax(dim=1) == hard).sum().item()
-    return loss.item() * hard.size(0), correct, hard.size(0)
+    probs = torch.softmax(logits.detach(), dim=1)[:, 1].cpu().numpy()
+    return loss.item() * hard.size(0), correct, hard.size(0), probs, hard.detach().cpu().numpy()
 
 
-def run_epoch(model, loader, device, label_smoothing: float, optimizer=None) -> Tuple[float, float]:
-    """One pass over `loader`. Training when `optimizer` is given, else evaluation."""
+def run_epoch(model, loader, device, label_smoothing: float, optimizer=None,
+              return_probs: bool = False):
+    """One pass over `loader`. Training when `optimizer` is given, else evaluation.
+
+    With `return_probs`, also returns the per-sample P(class 1) and the true labels, so
+    the caller can compute threshold-free metrics (AUC) without a second forward pass.
+    """
     train = optimizer is not None
     model.train() if train else model.eval()
 
     total_loss, total_correct, total_n = 0.0, 0, 0
+    all_probs, all_labels = [], []
     context = torch.enable_grad() if train else torch.no_grad()
     with context:
         for batch in loader:
-            loss_sum, correct, n = _step(model, batch, device, label_smoothing, train, optimizer)
+            loss_sum, correct, n, probs, labels = _step(
+                model, batch, device, label_smoothing, train, optimizer)
             total_loss += loss_sum
             total_correct += correct
             total_n += n
+            if return_probs:
+                all_probs.append(probs)
+                all_labels.append(labels)
 
-    if total_n == 0:
-        return 0.0, 0.0
-    return total_loss / total_n, total_correct / total_n
+    loss = total_loss / total_n if total_n else 0.0
+    acc = total_correct / total_n if total_n else 0.0
+    if not return_probs:
+        return loss, acc
+    probs = np.concatenate(all_probs) if all_probs else np.zeros(0)
+    labels = np.concatenate(all_labels) if all_labels else np.zeros(0)
+    return loss, acc, probs, labels
 
 
 def fit(
@@ -324,8 +410,14 @@ def fit(
 
         started = time.time()
         train_loss, train_acc = run_epoch(model, train_loader, device, config.label_smoothing, optimizer)
-        val_loss, val_acc = run_epoch(model, val_loader, device, config.label_smoothing)
+        val_loss, val_acc, val_probs, val_labels = run_epoch(
+            model, val_loader, device, config.label_smoothing, return_probs=True)
         scheduler.step(val_loss)
+
+        from bed.evaluation.classification import balanced_accuracy, roc_auc
+
+        val_auc = roc_auc(val_labels, val_probs)
+        val_balanced = balanced_accuracy(val_labels, (val_probs >= 0.5).astype(int))
 
         metrics = EpochMetrics(
             epoch=epoch,
@@ -335,12 +427,19 @@ def fit(
             val_acc=val_acc,
             lr=optimizer.param_groups[0]["lr"],
             seconds=time.time() - started,
+            val_auc=val_auc,
+            val_balanced_acc=val_balanced,
         )
         logger.info(metrics.format())
         history.append(asdict(metrics))
 
-        if val_acc > best_val_acc:
-            best_val_acc = val_acc
+        # `monitor` selects the checkpoint. Accuracy is a poor criterion on an
+        # imbalanced task -- on the 63/37 made/missed pool a majority-class epoch
+        # scores 0.632 -- so that campaign monitors val_auc instead. NaN (a
+        # single-class val batch) never beats the incumbent.
+        selected = val_auc if config.monitor == "val_auc" else val_acc
+        if not np.isnan(selected) and selected > best_val_acc:
+            best_val_acc = selected
             epochs_without_improvement = 0
             torch.save(
                 {

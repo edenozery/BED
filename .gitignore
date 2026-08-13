@@ -51,3 +51,9 @@ outputs/
 
 # hand-labeled ground truth is irreplaceable human effort -- always tracked
 !data/ground_truth/
+
+# the frozen made/missed test split: a few KB that define which clips every reported
+# number was measured on. Regenerating it later would silently change the benchmark.
+!data/processed/
+data/processed/*
+!data/processed/splits/

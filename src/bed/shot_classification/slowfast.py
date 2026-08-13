@@ -138,6 +138,61 @@ class SlowFastShotClassifier:
         logits = self.model(clip.unsqueeze(0).to(self.device))
         return torch.softmax(logits, dim=1)[0, 1].item()
 
+    @torch.no_grad()
+    def classify_windows(
+        self,
+        frames: Sequence["np.ndarray"],
+        ball_track: Sequence[Optional["object"]],
+        fps: float,
+        window_sec: float = 5.0,
+        stride_sec: float = 1.0,
+        threshold: float = 0.5,
+        crop_px: int = 560,
+    ) -> List[ShotResult]:
+        """Slide a window over a video and score each one for a shot.
+
+        Each window is turned into the same input the model was trained on: frames
+        cropped to `crop_px` around the tracked ball, resized, and sampled to
+        `num_frames`. Feeding raw uncropped frames instead would be out of
+        distribution -- the model has only ever seen ball-centered crops.
+
+        `frames` are BGR arrays and `ball_track[i]` is the resolved ball for frame i
+        (or None). Frames with no ball hold the last known position, matching how
+        the training clips were rendered.
+        """
+        import torch as _torch
+
+        from bed.data_prep.crop_clips import crop_around
+        from bed.data_prep.rim_centric import IMAGENET_MEAN, IMAGENET_STD, uniform_sample_indices
+
+        window = max(1, int(window_sec * fps))
+        stride = max(1, int(stride_sec * fps))
+
+        results: List[ShotResult] = []
+        for start in range(0, max(1, len(frames) - window + 1), stride):
+            end = min(len(frames), start + window)
+            idx = [start + i for i in uniform_sample_indices(end - start, self.num_frames)]
+
+            last = None
+            crops = []
+            for i in idx:
+                det = ball_track[i] if i < len(ball_track) else None
+                if det is not None:
+                    last = det.center
+                centre = last or (frames[i].shape[1] / 2, frames[i].shape[0] / 2)
+                crops.append(crop_around(frames[i], centre, crop_px, self.resize))
+
+            x = _torch.from_numpy(np.stack(crops)).permute(0, 3, 1, 2).float() / 255.0
+            x = ((x[:, [2, 1, 0]] - IMAGENET_MEAN) / IMAGENET_STD)  # BGR -> RGB, normalize
+            prob = float(_torch.softmax(self.model(x.unsqueeze(0).to(self.device)), dim=1)[0, 1])
+
+            results.append(ShotResult(
+                start_frame=start, end_frame=end - 1,
+                start_time=start / fps, end_time=end / fps,
+                shot_prob=prob, is_shot=prob >= threshold,
+            ))
+        return results
+
     def classify_from_embeddings(
         self,
         embeddings: Sequence[np.ndarray],
@@ -147,6 +202,6 @@ class SlowFastShotClassifier:
         threshold: float = 0.5,
     ) -> List[ShotResult]:
         raise NotImplementedError(
-            "slowfast classifies raw rim-centric video clips, not embeddings. "
-            "Use classify_clip() with a (T, 3, H, W) tensor from bed.data_prep.rim_centric."
+            "slowfast reads pixels, not precomputed embeddings. Use classify_windows() "
+            "with video frames and a ball track, or classify_clip() for a single clip."
         )

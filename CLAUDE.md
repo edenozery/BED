@@ -346,6 +346,250 @@ augmentation and every other regulariser did nothing. The frozen features simply
 not contain more extractable signal, so constraining the head cannot surface any.
 Overfitting was a symptom, not the bottleneck.
 
+## Shot *timing*: the window classifier is the wrong tool, and that is structural
+
+`bed.shot_classification.localize` + `scripts/locate_shots.py` time each shot to the
+release frame. The route there corrected three of my own wrong assumptions, all worth
+not repeating.
+
+**A sliding window cannot localise a release, at any stride.** Slide a 5 s window over
+one shot and every window containing it scores high, so the response is a *plateau as
+wide as the window*, not a peak. Its argmax is +/- 2.5 s. A finer stride sharpens the
+plateau's edges and adds no timing information. `test_locate_shots_beats_the_plateau_argmax`
+pins this: on a synthetic plateau the argmax is >30 frames off, the fused localiser
+within 5.
+
+**What actually times a shot is the ball, and the decisive test is the rim.** The final
+design is rim-arrival-first: find where the ball reaches the hoop, then walk *backwards*
+to the start of that flight. Four filters, each one added because the previous version
+demonstrably failed on `videos/finals2025.mp4`:
+
+| filter | why | effect |
+|---|---|---|
+| duration >= 12 frames, rise >= 150 px | every dribble bounce is a rising run | 59/min -> 12/min |
+| no run crosses a scene cut | at a cut the ball "moves" hundreds of px | removed ~6 fabrications |
+| ball must reach within 150 px of the rim | a pass or dribble never does | 13 launches -> 6 |
+| backtrack from the arrival, not forward from the first ascent | on a drive the first rise is the dribble | fixed a ~2 s error |
+
+Ascent runs are bimodal (median rise 79 px, p90 399 px) and rim distance is starkly so:
+6 launches within 50 px, 7 no closer than 288 px, nothing between. Both thresholds sit
+in empty valleys, not on a tuned edge.
+
+Result on finals2025.mp4: **7 shots in 67 s**, 5 with reliable timing, 2 flagged
+`timing_reliable: false` because the broadcast cut to a camera already showing the ball
+in flight — the shot is real, the release happened off-camera.
+
+**Three mistakes I made reading this data, all of the same kind: judging from too small
+a view.**
+
+1. Called a genuine long three "a player dribbling" from a +/-15-frame ball-centred
+   contact sheet. Ball-centred crops *clip at the image edge*, silently re-centring the
+   panel. The trajectory data was unambiguous — 74/80 frames detected at conf ~0.85
+   tracing a clean parabola. `scripts/inspect_releases.py --full-frame` exists because of
+   this; prefer it for verification.
+2. Emitted one event per positive classifier region. Fine for a sharp gate, but the gate
+   saturates on continuous footage, making the whole video one region and collapsing
+   every shot into one event. Events are now keyed to ball launches, not regions.
+3. Assumed rim proximity fixed the timing too. It only confirms a shot *occurred*.
+
+**The classifier contributes almost nothing here.** It fires on 593/933 windows (64%),
+so as a gate it barely filters; essentially all the precision comes from ball kinematics
+plus the rim. That is the same domain-shift failure noted below — worth remembering
+before optimising the classifier further *for this purpose*.
+
+**Not validated numerically.** There is no labelled release-frame ground truth in the
+repo, so none of this is scored — it was checked by eye on 7 events. Before trusting the
+timing, label release frames on a clip the way `data/ground_truth/finals2025.jsonl` was
+built. The seven-events-in-67 s figure is plausible, not verified.
+
+## Made-vs-missed: the prototype's dataset is confounded (verified)
+
+Before using any made/missed number from this repo, know this.
+
+`datasets/shot_vs_noshot_clips/shot_made_missed_small_rim_centric_small` (1420 clips, the
+set **every** prior made/missed checkpoint trained on) is not a random balance of the
+2002-clip pool. It is a **prefix cut of the clip-ID axis**: every kept `missed` clip has
+ID <= 3751, every one of the 582 discarded ones has ID >= 3763, and `made` spans 15-6856.
+
+| set | ID-threshold oracle | majority |
+|---|---|---|
+| balanced 1420 | **0.7275** | 0.5183 |
+| full 2002 | 0.6339 | 0.6324 |
+
+So 348 made clips (24.5% of that set) sit where **zero** missed clips exist, and knowing
+only `id > 3751` scores 0.7275. The shortcut is learnable from pixels: nearest-centroid on
+cached mean-pooled ViT features predicts the ID region at **0.724** within made clips and
+**0.698** within missed (majority ~0.53) — content drift across source games.
+
+Those same mean-pooled features carry **no** made/missed signal (0.548 vs 0.632 majority;
+0.501 in the confound-free zone), which is expected — the outcome is a ~0.5 s event and
+mean-pooling destroys it.
+
+**Therefore `slowfast v1_64f`'s 0.9225 is retired, not beaten.** It is also the max of a
+7-epoch oscillating history (`0.891, 0.908, 0.905, 0.877, 0.9225, 0.873, 0.866`, sd 0.019)
+at n_val=284 where one SE is 1.8 points, and its three sibling runs differ in frames *and*
+optimizer *and* augmentation at once. **Train on the full 2002-clip pool** (736 made /
+1266 missed, 36.8/63.2), which is clean.
+
+## Made-vs-missed: results (rim-centered SlowFast wins)
+
+**Production model: `shot_outcome.slowfast_rim.v1`, test ROC-AUC 0.9350 +/- 0.0086
+(5 seeds).** All numbers below are on a frozen 316-clip test set drawn *before* any
+training from the clean 2002-clip pool, epoch selected on validation AUC. AUC is primary
+because the pool is 63/37, where always-"missed" scores 0.632 accuracy.
+
+| model | input | test AUC |
+|---|---|---|
+| **SlowFast** | **rim-centered, whole clip** | **0.9350 +/- 0.0086** |
+| SlowFast | ball-centered, whole clip | 0.9128 +/- 0.0091 |
+| SlowFast | ball-centered, tail | 0.9022 |
+| SlowFast | rim-centered, tail | 0.9065 |
+| ViT frozen | ball-centered, tail | 0.8399 |
+| ViT frozen | rim-centered, tail (vit_small) | 0.7511 |
+| ViT frozen | rim-centered, whole clip | 0.6467 |
+| ViT frozen | rim-centered, +/-0.5 s on arrival | 0.5815 |
+
+Rim beats ball by **+0.0221 (t=3.6, 4/5 seeds)**.
+
+**The frozen tier is actively misleading on this task, and nearly caused the wrong call.**
+With frozen ViT features rim sits 16 points *behind* ball (0.647 vs 0.805) and the obvious
+reading is "rim-centering is wrong". It is an artifact of the backbone: a ~14 px ball is
+0.4% of a rim crop and does not survive global average pooling, whereas a ball-centered
+crop keeps the ball at the centre of every frame so even a global vector encodes it.
+End-to-end training gains rim **+0.18** and reverses the ranking. Corroborating evidence
+for the pixel-size mechanism: rim accuracy falls monotonically as the crop widens and the
+ball shrinks (320 px 0.647 -> 560 px 0.611), while 4x more frozen capacity (vit_small)
+buys only +0.01.
+
+**Do not cheap-tier a small-object task.** The frozen-feature tier is fast and was right
+about the sibling shot/no-shot task, but here it inverted the answer.
+
+**Whole clip beats an arrival-aligned tail end-to-end (+0.026, t=8.3, 3/3)** -- the exact
+opposite of the frozen tier, where the tail won by +0.10. SlowFast learns what to attend
+to temporally, so extra context helps; a frozen head cannot ignore the pre-arrival footage
+and gets diluted by it. A large amount of window-engineering (offset sweeps, tail-start
+sweeps) was solving a problem that only exists downstream of a frozen backbone.
+
+**Nulls:** horizontal-flip augmentation -0.0023 (2/3) despite made/missed being genuinely
+flip-invariant; vit_small over vit_tiny +0.01; wider rim crops hurt.
+
+**Method note:** an intermediate 3-seed comparison read +0.0197 at t=1.9, 2/3 -- not
+reportable. It took 5 seeds to reach t=3.6. Consistent with the rest of this file: 3 seeds
+is the floor, not the standard, when a difference is near 2 points.
+
+**Beyond accuracy, rim-centering is the more deployable input**: the rim is detected in
+~94% of probed frames and needs no tracking, while the ball needs detection *plus*
+association and resolves in only 20-35% of frames on raw broadcast footage. This dataset
+cannot show that advantage -- only 7 of 2001 clips have ball coverage below 0.5 -- so the
+robustness case rests on the deployment numbers, not on these results.
+
+**Known gap: this model cannot yet be run on a real game.** It classifies a pre-cut clip
+whose shot moment is already known. Shot detection on continuous footage currently flags
+93% of frames (see the shot-timing section), and the rim arrivals used here came from
+cached tracks on clean 5-second clips. Fixing continuous-footage shot detection is the
+blocker, not made/missed accuracy.
+
+## Made-vs-missed: rim-centered inputs (Stage 1 built)
+
+`data/processed/rim_clips_{full,aligned}/{made,missed}` — 2001 clips each, 320 px crops
+centred on the rim, downscaled to 224. Built by `scripts/build_rim_clips.py` from cached
+rim boxes + cached ball tracks; no re-detection, no manual labelling.
+
+- **crop_px=320** chosen by rendering 256/360/480/640 and looking: at 480+ the rim is too
+  small, at 256 long rim-outs leave frame. At 320 the rim is ~25 px and the ball ~14 px in
+  the 224 output.
+- **Rim centres are tracked per frame, then cleaned** (`data_prep/rim_boxes.py`), not held.
+  The camera pans a median of 176 px per clip (p90 491), so a single held centre — what
+  `build_hoop_features._pick_hoop` computes — is wrong on the moving-camera tail; but the
+  raw per-frame box jumps hoops on 7.6% of clips, which would inject fake motion. On a
+  static camera the cleaned track matches the held position to 4-6 px, so it is never worse.
+- **Rim arrivals: 93.7% confident** (1874/2001 via `localize.find_rim_arrivals`), 6.3%
+  fall back to closest-approach, 0 clips with no ball track. Ball coverage median 1.00,
+  p10 0.86 — far better than the ~20-35% the registry warns about for broadcast footage,
+  because these clips are pre-cut around the shot.
+- Render verified: 0 undecodable, 0 blank, full median 156 frames (5.2 s @ 30 fps), aligned
+  median 31 (~1.0 s = +/-0.5 s).
+
+**A confound found while inspecting: 35% of the full-clip variant contains a scene cut,
+against 5% of the aligned variant.** These are ~5 s broadcast highlights and many cut to a
+replay or another angle, during which the rim crop points at nothing. So a win for the
+aligned variant would have two candidate causes — 32 Hz vs 6.2 Hz sampling of the decisive
+event, *and* avoiding cut contamination. Disentangle by repeating the comparison on the
+cut-free subset before attributing it to temporal resolution.
+
+## Inference window length: detection and timing want different values
+
+Measured on 600 labelled clips (`scripts/eval_sliding_window_length.py`), sliding a window
+across each clip at 1 s stride and predicting "shot" if any window fires:
+
+| window | win/clip | acc | AUC | recall shot | recall no_shot |
+|---|---|---|---|---|---|
+| 1.50s | 4.1 | 0.528 | 0.775 | 0.063 | 0.993 |
+| 2.50s | 3.1 | 0.631 | 0.899 | 0.273 | 0.990 |
+| 3.50s | 2.1 | 0.828 | 0.965 | 0.683 | 0.973 |
+| 4.53s | 1.1 | 0.942 | 0.986 | 0.903 | 0.980 |
+| **5.00s** | 1.0 | **0.967** | **0.994** | 0.950 | 0.983 |
+
+**Do not shorten the detection window.** The test is deliberately stacked for short
+windows -- sliding guarantees the shot is inside *some* window, and max aggregation gives
+a 1.5 s window four chances to fire against one for 5 s -- and they still collapse. AUC
+falls with them, so this is lost discrimination, not a tunable operating point.
+
+**But ~3.0-4.0 s is better for *timing* a shot that has already been detected.** Timing
+does not need accuracy, it needs *contrast* between adjacent windows, and a window short
+enough to sit in shot-free footage provides it. Swept over 9 lengths on the 7 shots of
+finals2025 (`scripts/compare_release_windows.py`):
+
+| window | mean edge | usable | min curve |
+|---|---|---|---|
+| 2.0s | 0.431 | 4/7 | 0.00 |
+| 2.5s | 0.533 | 4/7 | 0.00 |
+| 3.0s | 0.590 | 6/7 | 0.00 |
+| 3.75s | **0.698** | 6/6 | 0.01 |
+| 4.0s | 0.685 | 6/6 | 0.04 |
+| 5.0s | 0.502 | 4/6 | 0.28 |
+
+The peak is a **broad plateau, not a point**: every length from 3.0 to 4.0 s recovers 6
+usable edges, and with 7 shots on one video the 0.05-0.10 spread in mean edge between them
+is not resolvable. Treat 3.0-4.0 s as equivalent.
+
+**The pipeline ships 5.0 s for detection and 3.0 s for timing**
+(`locate_shots.py --release-window-sec`, default 3.0), which needs a second inference pass
+around each shot rather than reusing the gate's cached windows. 3.0 s is picked from within
+the plateau because it is the only setting that can even *attempt* every shot -- longer
+windows need more footage before the first shot than exists. Effect on finals2025: usable
+edges 4/7 -> 6/7, with shots 4 and 7 going from edge 0.026 / 0.015 (curves pinned at 0.99
+by a neighbouring shot) to 0.891 / 0.727.
+
+The trustworthy column is `min curve`, which rises monotonically with window length
+(0.00 -> 0.28) across all 9 points. That is the contamination mechanism measured directly:
+a longer window reaches further behind its trailing edge, is more likely to swallow a
+neighbouring shot, and therefore less likely to ever reach an off-state. On finals2025
+shot 7's 5 s search window provably contains shot 6, 5.77 s earlier.
+
+Both ends of the range fail, for opposite reasons -- an edge needs a reliable off-state
+*and* a reliable on-state. At 5 s the off-state fails (min curve 0.28, nothing to rise
+from). At 1.5 s the on-state fails: shot recall is 6%, so the model barely fires even with
+the shot in view, and the curve reaches 0.00 but never rises. Use this only *inside* an
+already-detected shot; as a detector 3.5 s misses 32% of shots.
+
+**A dataset defect worth knowing, and a claim about it that did NOT hold up.** 99.9% of
+`no_shot` training clips are exactly 4.53 s (2 distinct durations across 1438 clips) while
+shot clips span 4.53-6.00 s over 46 distinct durations -- duration alone nearly separates
+the classes. Since 32 frames are sampled from whatever length the clip is, duration
+reaches the model as apparent motion speed, so I proposed the model had learned
+"slower motion => shot" and that this drove its over-firing on continuous footage.
+**The data says that effect is small.** Feeding 4.53 s windows -- exactly the `no_shot`
+length, which should trigger the shortcut hardest -- still recalls 90.3% of shots against
+95.0% at 5 s. A ~5-point effect, not the mechanism. The real story is that the model needs
+close to its full trained context and degrades smoothly without it.
+
+**Method note.** The first version of this measurement used one fixed central window per
+clip and reported far worse numbers (0.546 shot recall at 3.5 s vs 0.683 here). That was
+an artifact: the rim arrival sits at a median 3.43 s of a 5.13 s clip, so a central 3.5 s
+window contained the shot in only 68% of clips, and the model was scored wrong for
+correctly answering "no shot". Always slide, or place the window on the known event.
+
 ## Conventions established so far
 
 - **Pluggable-backend interfaces** wherever the original prototype had multiple

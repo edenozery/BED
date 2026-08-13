@@ -179,6 +179,57 @@ shot_classification:
       status: overfit_flagged
       notes: "train_acc reached 1.0 on a 300-clip dataset -- clear overfitting signature, not a reliable comparison point yet."
 
+# Made-vs-missed is a separate task from shot-vs-no-shot above; keep the metrics apart.
+# Every number here is test-set (a frozen 316-clip split drawn before any training) on the
+# CLEAN 2002-clip pool, epoch selected on validation AUC. Not comparable with the
+# prototype's made/missed figures, which came from a confounded set -- see dataset_notes.
+shot_outcome:
+  slowfast_rim:
+    latest: v1
+    v1:
+      path: models/shot_outcome/slowfast_rim/v1/best_model.pt
+      arch: slowfast_r50
+      task: made_vs_missed
+      input: rim-centered 320px crops -> 224, whole clip, 32 frames @112
+      metrics:
+        test_roc_auc: 0.9350
+        test_roc_auc_sd: 0.0086
+        seeds: 5
+        checkpoint_test_roc_auc: 0.9362   # the shipped seed, selected on val AUC 0.9614
+        test_balanced_acc: 0.8623
+        test_accuracy: 0.8703
+        test_prevalence: 0.405
+      status: production
+      notes: >
+        BEST made/missed model measured in this project, and the first trustworthy one.
+        Rim-centered input beats ball-centered by +0.0221 (t=3.6, 4/5 seeds, 5 seeds each,
+        identical splits and test set) -- 0.9350 vs 0.9128.
+        Two findings that only appear end-to-end, both of which invert what the frozen
+        tier said:
+          - Frozen ViT features put rim 16 points BEHIND ball (0.647 vs 0.805). That was
+            an artifact of the backbone, not the anchor: a ~14 px ball is 0.4% of a rim
+            crop and does not survive global pooling, while a ball-centered crop keeps the
+            ball centred in every frame. End-to-end training gains rim +0.18.
+          - Whole clip beats a rim-arrival-aligned tail (+0.026, t=8.3, 3/3). With frozen
+            features the tail won by +0.10. SlowFast learns what to attend to temporally,
+            so extra context helps instead of diluting.
+        Nulls: horizontal-flip augmentation -0.002 (2/3); vit_small over vit_tiny +0.01 at
+        the frozen tier; wider rim crops hurt (560 px scored 0.611 vs 320 px 0.647).
+        Deployment argument beyond accuracy: the rim is detected in ~94% of probed frames
+        and needs no tracking, whereas the ball needs detection plus association and
+        resolves in only 20-35% of frames on raw broadcast footage.
+        Needs PYTORCH_ENABLE_MPS_FALLBACK=1 on Apple Silicon.
+  slowfast_ball:
+    latest: v1
+    v1:
+      path: null
+      arch: slowfast_r50
+      task: made_vs_missed
+      input: ball-centered 560px crops -> 224, whole clip
+      metrics: {test_roc_auc: 0.9128, test_roc_auc_sd: 0.0091, seeds: 5}
+      status: candidate
+      notes: "Matched reference for slowfast_rim. Same splits, test set and recipe."
+
 possession:
   sam1_single_frame:
     latest: v1
