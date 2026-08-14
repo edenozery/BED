@@ -80,12 +80,23 @@ out in the commit message and a code comment.
 
 ## Layout note: symlinks
 
-`datasets/`, `videos/`, `outputs/`, and everything under `data/processed/` except
-`splits/` are **symlinks into the prototype repo**, so ~140 GB of clips, caches and
-renders is shared rather than duplicated. `data/ground_truth/` and
-`data/processed/splits/` are real files and tracked in git — they are hand-labelled and
-irreplaceable. If the prototype repo ever moves, re-point the symlinks; nothing else
+`datasets/`, `videos/`, `outputs/`, `shot_detection_cache_basket/`, and everything under
+`data/processed/` except `splits/` are **symlinks into the prototype repo**, so ~140 GB of
+clips, caches and renders is shared rather than duplicated.
+`shot_detection_cache_basket/boxes/` (3722 npz files, one rim box per source frame) is the
+only prototype cache anything here still reads — `build_release_clips.py`,
+`build_rim_clips.py`, `make_windowed_features.py` and `test_rising_edge.py` default to it.
+The 47 GB `shot_detection_cache/` is referenced by nothing and was left behind.
+
+`data/ground_truth/` and `data/processed/splits/` are real files and tracked in git — they
+are hand-labelled and irreplaceable. If the prototype repo ever moves, re-point the symlinks; nothing else
 depends on its location.
+
+`SAMURAI/` and `third_party/KaliCalib/` are real copies, not symlinks, because they are
+imported at runtime. Their nested `.git` directories (591 MB of upstream history) were
+removed — the full clones are still in the prototype repo if you ever need them. Only
+`sam2.1_hiera_tiny.pt` is used of the four SAM2 checkpoints; the others are kept because
+`SAMURAI/sam2/checkpoints/download_ckpts.sh` is a slow way to get them back.
 
 ## Environment
 

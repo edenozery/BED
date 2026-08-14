@@ -72,3 +72,9 @@ data/processed/*
 # A bare `dir/` pattern does not match a symlink, so each needs an unslashed entry too
 # -- otherwise git offers to commit the link itself, which would break on any other
 # machine. data/processed/* already covers the per-dataset symlinks under it.
+
+# Rim boxes per source frame, consumed by the dataset-building scripts
+# (build_release_clips.py, build_rim_clips.py, make_windowed_features.py).
+# Symlink into the prototype repo, like datasets/ and videos/.
+shot_detection_cache_basket/
+shot_detection_cache_basket
