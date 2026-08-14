@@ -181,6 +181,37 @@ def ball_by_frame(ctx: VideoContext, **kwargs) -> List[Optional[object]]:
     return dense
 
 
+def player_detections(ctx: VideoContext, refresh: bool = False):
+    """Every player box per frame.
+
+    Not consumed by shot detection or made/missed -- it exists for possession tracking,
+    which needs to know which player the ball belongs to. Cached alongside the ball so a
+    possession pass costs no re-detection.
+    """
+    from bed.common.detections import read_jsonl, write_jsonl
+    from bed.detection.player import PlayerDetector
+
+    path = ctx.cache / "players.jsonl"
+    if path.exists() and not refresh:
+        return read_jsonl(path)
+
+    detector = PlayerDetector()
+    found = []
+    for i, frame in enumerate(ctx.frames):
+        found.extend(detector.detect_players(frame, frame_idx=i))
+    write_jsonl(found, path)
+    return found
+
+
+def players_by_frame(ctx: VideoContext, refresh: bool = False) -> List[List]:
+    """`player_detections` grouped per frame, which is what the possession trackers take."""
+    grouped: List[List] = [[] for _ in range(len(ctx.frames))]
+    for det in player_detections(ctx, refresh=refresh):
+        if 0 <= det.frame < len(grouped):
+            grouped[det.frame].append(det)
+    return grouped
+
+
 def rim_positions(ctx: VideoContext, stride: int = DEFAULT_RIM_STRIDE,
                   refresh: bool = False) -> Dict[int, Sequence[float]]:
     """Rim centre at every `stride`-th frame.

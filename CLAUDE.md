@@ -34,7 +34,11 @@ without checking the phase plan below first.
   `bed classify-shots`. The other four architectures the prototype tried
   (ViT-temporal, SlowFast, TimeSformer, trajectory-LSTM) are stubbed
   (`NotImplementedError`) but not implemented — that's Phase 4.
-- **Phase 3 (in progress):** `src/bed/possession/`.
+- **Phase 3 (components done, NOT integrated):** `src/bed/possession/`. All three
+  sub-phases below are ported and verified in isolation, but **no possession strategy is
+  wired into `bed analyze`** — the pipeline caches player boxes and never uses them.
+  **This is the next subsystem to work on; see "Possession: the next subsystem" below
+  before starting, especially the note that its original blocker has since disappeared.**
   - **3a (done):** `bbox_state_machine` ported from `bed_pipeline/pipeline_players.py`
     (where it was duplicated inline across two `main()` branches), plus
     `bed.tracking.interpolation` — verifying against real footage showed the state
@@ -128,11 +132,16 @@ without checking the phase plan below first.
   - **What is missing is validation, not capability**: there are no made/missed labels on
     continuous footage, so the outcome calls are unscored outside the pre-cut clip set.
 
-**Where to pick up.** In rough order of value:
-1. **Label made/missed on finals2025's 8 detected shots** — cheap, and the only way to
-   know whether the 0.9350 outcome model holds up on continuous broadcast footage.
+**Where to pick up.** The owner's chosen next focus is **possession — detecting and
+tracking the player who has the ball**; read "Possession: the next subsystem" below. After
+that, in rough order of value:
+1. **Label the shot calls on real footage** — `outputs/analysis_game7_full.json` has 33
+   shots and `outputs/game7_shots.mp4` renders them. Nothing about continuous-footage
+   detection or made/missed is validated, and the 64% field-goal rate against a realistic
+   ~46-50% says something is wrong in one of two directions that labels would separate.
 2. **Ball-tracking false positives**: every gap-filler invents a ball in all 23
-   genuinely-absent frames (FP rate 1.000). Nothing tested touches this.
+   genuinely-absent frames (FP rate 1.000). Nothing tested touches this, and it matters
+   much more for possession than it did for shots.
 3. **A second labelled clip** for ball tracking — SAMURAI's margin rests on one 19-frame
    gap on one clip.
 4. **Release-timing labels on non-training clips** — 8 of the 25 random clips were in the
@@ -912,6 +921,81 @@ deliberately built without.
 frames* and no outcome labels, so 6-made/2-missed is unverified; 0.9350 was measured on
 pre-cut clips, not continuous broadcast. Labelling outcomes on this clip is cheap (8 calls)
 and would be the first real test of the model outside its training distribution.
+
+## Possession: the next subsystem (start here)
+
+**Goal: detect and track the player who has the ball.** The components exist and are
+verified in isolation; the integration and all of the measurement do not.
+
+### What already exists
+
+`src/bed/possession/` (771 lines), all ported and verified against real footage:
+
+| file | what it does |
+|---|---|
+| `state_machine.py` | the shared NONE -> CANDIDATE -> POSSESSOR skeleton |
+| `bbox_state_machine.py` | predicate: ball centre inside a player's box |
+| `pose_based.py` | predicate: wrist proximity (a closer proxy for holding it) |
+| `sam_refinement.py` + `samurai_backend.py` | tighten a possessor box into a mask |
+| `spans.py` | contiguous possession runs |
+| `factory.py` | `select_strategy("bbox_state_machine" \| "pose_based")` |
+
+`bed track-possession` runs a strategy over a video. Unit tests:
+`tests/unit/test_possession.py`, `test_pose_possession.py`.
+
+### The blocker recorded in Phase 3a has since disappeared — verify this first
+
+Phase 3a found POSSESSOR was **unreachable**: the state machine needs N *consecutive*
+frames of containment and "the detector resolves the ball in only ~20% of frames". That
+number is now obsolete. With the shipped tracker (raw detections + SAMURAI gap-bridging)
+the pipeline measured **80-100% of frames resolved per chunk, 90% over the full game7**
+(18500/20525). The premise that made possession hard is gone.
+
+**But do not just turn it on.** The reason coverage went from 20% to 90% is gap-filling,
+and gap-filling has a measured false-positive rate of **1.000** — it invents a ball in
+every genuinely-absent frame. For shot classification that barely mattered (a shifted crop
+of a 360px window). **For possession it is the whole signal**: a fabricated ball position
+inside the wrong player's box produces a confident, wrong possessor. Expect this to be the
+dominant failure mode, and prefer the *raw* detections plus an explicit "no ball" state
+over a filled track, at least until it is measured.
+
+### What is missing
+
+1. **No possession stage in the pipeline.** `bed analyze` never calls a tracker.
+   `bed.pipeline.stages.players_by_frame` exists and caches `players.jsonl` specifically
+   so this costs no re-detection — it is currently unused by anything.
+2. **No ground truth, so nothing is measured.** There is no possession equivalent of
+   `data/ground_truth/finals2025.jsonl`. Every claim about possession in this repo is
+   "the code runs", never "it is right". Building a labelled clip is the highest-value
+   first move, exactly as it was for ball tracking and release timing.
+3. **No identity across frames.** Both strategies answer "which box has the ball *now*",
+   returning a `Detection`, not a stable player ID. Tracking a possessor *through* an
+   occlusion or a scene cut needs player re-identification, which does not exist here.
+   `sam_refinement` can follow one player's mask through a segment and is the closest
+   thing available.
+4. **Scene cuts are not handled.** Possession cannot persist across a camera change, and
+   nothing in `possession/` knows about `bed.common.scene_cuts`. The shot pipeline learned
+   this the hard way — see the retracted camera-flash finding.
+
+### Prototype sources, if you need to check what the original did
+
+Left in place and untouched per the phase rules — **do not delete or "clean up"**:
+`bed_pipeline/pipeline_players.py`, `bed_pipeline/pipeline_players_samurai.py`,
+`bed_pose_pipeline/pipeline_players.py`, `bed_pose_pipeline/samurai_player_tracker.py`.
+Superseded drafts are in `archive/possession_history/`. The port already extracted the
+state machine from these (it was duplicated **four** times over); go back to them for
+behaviour the port may have dropped, not to re-port them.
+
+### Suggested order
+
+Label a possession clip first (who has the ball, per frame, on a few hundred frames),
+because every decision below depends on being able to score it. Then wire a possession
+stage into `bed analyze` reusing the cached player boxes, compare bbox vs pose vs
+raw-versus-filled ball on the labels, and only then consider re-identification.
+
+Two conventions this repo has earned the hard way and that apply directly here: **3 seeds
+is the floor when a difference is under ~1.5 points**, and **a number that only exists in
+a chat transcript is not a result** — put it behind a committed script.
 
 ## Conventions established so far
 

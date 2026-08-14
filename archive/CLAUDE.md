@@ -7,7 +7,11 @@ directory is imported by `src/bed/` or any active code path.
 - `pipeline_history/` — earlier drafts of the ball-detection/shot-classification
   pipeline (pre-ViT, pre-made/missed) that led to the current `bed_pipeline/pipeline.py`.
 - `possession_history/` — earlier drafts of the player-detection/possession pipeline
-  before the possession state machine existed or stabilized.
+  before the possession state machine existed or stabilized. **Relevant if you are
+  working on possession**, which is the next subsystem: these are the drafts the
+  `src/bed/possession/` port came from, alongside the still-in-place
+  `bed_pipeline/pipeline_players.py` and `bed_pose_pipeline/pipeline_players.py`.
+  Consult them for behaviour the port may have dropped, not to re-port them.
 - `pipeline_slowfast_monolith/` — an abandoned attempt to merge ball+shot+player+
   possession+SlowFast-made/missed into one 2000+ line script. Never adopted; the
   prototype stayed with separate, composable scripts instead. Contains two distinct

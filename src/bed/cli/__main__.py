@@ -164,10 +164,20 @@ def track_possession(
 ) -> None:
     """Detect ball + players, resolve the ball trajectory, and track who has possession.
 
-    Ball continuity matters here: a raw detector misses most frames, and the
-    possession state machine needs N *consecutive* contained frames, so the ball is
-    tracked and short gaps are filled before possession logic runs (see
-    `bed.tracking.interpolation`).
+    Ball continuity matters here: the state machine needs N *consecutive* frames of
+    containment, so gaps are filled before possession logic runs.
+
+    **Nothing here is measured.** There is no possession ground truth in this repo, so
+    every result is "the code ran", never "it is right". Read CLAUDE.md's "Possession: the
+    next subsystem" before trusting or extending this.
+
+    Two things to know before changing `--fill`. Coverage is no longer the problem it was
+    when this was written -- the shipped tracker resolves 90% of frames on a full game, not
+    the ~20% recorded in Phase 3a. But gap-filling has a measured false-positive rate of
+    1.000: it invents a ball in every genuinely-absent frame. That was harmless for shot
+    classification and is NOT harmless here, because a fabricated position inside the wrong
+    player's box yields a confident, wrong possessor. `--fill none` plus an explicit
+    no-ball state is the more honest baseline until this is scored.
     """
     from bed.detection.player import PlayerDetector
     from bed.possession.factory import select_strategy as select_possession
