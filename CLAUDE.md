@@ -121,12 +121,16 @@ without checking the phase plan below first.
   - **Made/missed: done.** Rim-centered SlowFast, test AUC 0.9350 +/- 0.0086 (5 seeds).
   - **Release detection + timing: done and measured against human labels.** The model
     finds 25/25 random releases; timing accuracy depends entirely on the placement rule.
-  - **The blocker for an end-to-end game pipeline is shot detection on continuous
-    footage**, which currently flags ~93% of frames. Made/missed is accurate but can only
-    be run on a clip whose shot moment is already known. Fix detection, not accuracy.
+  - **End to end works** on real footage: `scripts/shot_outcomes.py` runs release
+    detection then made/missed over a whole video. The old blocker (the 5 s shot
+    classifier flagged ~93% of frames on continuous footage) is bypassed -- the 1.5 s
+    release model, not the shot classifier, is what detects shots now.
+  - **What is missing is validation, not capability**: there are no made/missed labels on
+    continuous footage, so the outcome calls are unscored outside the pre-cut clip set.
 
 **Where to pick up.** In rough order of value:
-1. **Continuous-footage shot detection** (above) — unblocks everything downstream.
+1. **Label made/missed on finals2025's 8 detected shots** — cheap, and the only way to
+   know whether the 0.9350 outcome model holds up on continuous broadcast footage.
 2. **Ball-tracking false positives**: every gap-filler invents a ball in all 23
    genuinely-absent frames (FP rate 1.000). Nothing tested touches this.
 3. **A second labelled clip** for ball tracking — SAMURAI's margin rests on one 19-frame
@@ -502,11 +506,16 @@ association and resolves in only 20-35% of frames on raw broadcast footage. This
 cannot show that advantage -- only 7 of 2001 clips have ball coverage below 0.5 -- so the
 robustness case rests on the deployment numbers, not on these results.
 
-**Known gap: this model cannot yet be run on a real game.** It classifies a pre-cut clip
-whose shot moment is already known. Shot detection on continuous footage currently flags
-93% of frames (see the shot-timing section), and the rim arrivals used here came from
-cached tracks on clean 5-second clips. Fixing continuous-footage shot detection is the
-blocker, not made/missed accuracy.
+**This now runs on a real game** -- `scripts/shot_outcomes.py`, see the end-to-end section
+below. That took two changes: the release model replaced the 5 s shot classifier as the
+detector (the classifier flagged 93% of frames on continuous footage), and
+`bed.shot_classification.outcome` slides this whole-clip model to recover the resolution
+moment, which the training data never supervised.
+
+**The remaining gap is validation.** Every number above comes from pre-cut clips whose shot
+moment was already known, with rim arrivals from cached tracks. Nothing has scored this
+model on continuous broadcast footage, where the rim track is built from sparse probes and
+the window is positioned by a detector rather than by construction.
 
 ## Made-vs-missed: rim-centered inputs (Stage 1 built)
 
@@ -774,6 +783,45 @@ against 0.52-0.76. Never quote a single headline number across both strata.
 Caveats: 8 of the 25 random clips were in the release model's training set, so these are
 mildly optimistic; and false-positive counts in that table are high (5-14) because every
 extra detection anywhere in a clip counts, including on the 5 clips with no release at all.
+
+## End to end on a real game: release detection -> made/missed
+
+`scripts/shot_outcomes.py` + `outputs/shot_outcomes.mp4`. Joins the two halves that were
+built separately: the release model says *when* (`scripts/release_detect.py`), the
+rim-centered SlowFast says *whether it went in* (`bed.shot_classification.outcome`). Two
+timestamps per shot, from two models on two different crops -- ball-centered for the
+release, rim-centered for the outcome.
+
+On `videos/finals2025.mp4`, all 8 detections of the shipped release detector:
+
+| release | near a hand label | call | p(made) | flight | edge |
+|---|---|---|---|---|---|
+| 64 | 6 frames | MADE | 0.79 | 1.20 s | 0.42 |
+| 453 | 5 | MADE | 0.81 | 1.20 s | 0.56 |
+| 809 | 3 | MADE | 0.90 | 1.60 s | 0.56 |
+| 1123 | 0 | MADE | 0.75 | 1.33 s | 0.35 |
+| **1284** | **none (false positive)** | MISSED | 0.08 | **0.67 s** | **0.10** |
+| 1456 | 2 | MADE | 0.89 | 1.60 s | 0.64 |
+| 1690 | 1 | MISSED | 0.08 | 1.60 s | 0.29 |
+| 1868 | 0 | MADE | 0.91 | 1.47 s | 0.75 |
+
+**The outcome model looks like a shot verifier, which is a use it was not built for.** The
+one false positive -- the drive that never becomes a shot, the failure no threshold or
+run-length test on the release curve could remove -- is the minimum of BOTH columns that
+have nothing to do with the release model: edge strength 0.10 against 0.29-0.75, and flight
+0.67 s against 1.20-1.60 s. Both have a mechanism. Edge strength is how far the curve moved
+off neutral, and no ball goes through the net on a drive, so nothing drives the step. A
+0.67 s release-to-rim flight is too fast for a real jump shot.
+
+**Do not turn that into a gate yet: it is one false positive on one video.** The honest
+next step is to run this over more footage and see whether the separation survives, since
+a rim-based verifier would reintroduce the rim dependency the release detector was
+deliberately built without.
+
+**None of the made/missed calls here are scored.** finals2025 has hand-labelled *release
+frames* and no outcome labels, so 6-made/2-missed is unverified; 0.9350 was measured on
+pre-cut clips, not continuous broadcast. Labelling outcomes on this clip is cheap (8 calls)
+and would be the first real test of the model outside its training distribution.
 
 ## Conventions established so far
 
