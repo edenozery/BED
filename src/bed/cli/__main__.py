@@ -661,5 +661,73 @@ def analyze(
         typer.echo(f"wrote {render}")
 
 
+@app.command("render")
+def render_cmd(
+    analysis: Path = typer.Option(..., exists=True, help="JSON written by `bed analyze`"),
+    output: Path = typer.Option(..., help="Output annotated video path"),
+    video: Optional[Path] = typer.Option(None, help="Source video (defaults to the one named in the analysis)"),
+    conf: float = typer.Option(0.1, help="Ball confidence, to locate the stage caches"),
+    chunk_frames: int = typer.Option(2500, help="Must match the analyze run, to locate its caches"),
+    cache_dir: Path = typer.Option(Path("outputs/cache"), help="Where per-video stage caches live"),
+    no_ball: bool = typer.Option(False, "--no-ball", help="Skip the ball overlay"),
+) -> None:
+    """Render an annotated video from a finished `bed analyze` run.
+
+    Separate from `analyze` because analysis is expensive (a full game is ~56 min) and
+    rendering is not -- you should never have to re-run detection to change the video.
+    Streams frames, so it works on a full game where `analyze --render` cannot.
+
+    The ball overlay is reassembled from the per-chunk stage caches, which is why this
+    needs `--chunk-frames`/`--conf` to match the analyze run. Pass `--no-ball` if the
+    caches are gone.
+    """
+    from bed.common.detections import read_jsonl
+    from bed.pipeline import stages
+    from bed.pipeline.render import render_streaming
+    from bed.shot_classification.outcome import ShotOutcome
+    from bed.pipeline.events import Release, ShotEvent
+
+    payload = json.loads(analysis.read_text())
+    source = video or Path(payload["video"])
+    start, stop = payload.get("start", 0), payload["end"]
+    total, fps = payload["frames"], payload["fps"]
+
+    events = []
+    for shot in payload["shots"]:
+        release = Release(**shot["release"])
+        release.frame -= start
+        outcome = None
+        if "outcome" in shot:
+            outcome = ShotOutcome(**shot["outcome"])
+            outcome.resolution_frame -= start
+        events.append(ShotEvent(release=release, outcome=outcome))
+
+    samples = sorted((c["frame"] - start, c["prob"]) for c in payload["curve"])
+    cuts = [c - start for c in payload["scene_cuts"]]
+
+    ball = [None] * total
+    if not no_ball:
+        overlap = int(stages.CHUNK_OVERLAP_SEC * fps)
+        found = 0
+        for load_start, load_end, core_start, core_end in stages.plan_chunks(
+                start, stop, chunk_frames, overlap):
+            path = cache_dir / stages.cache_key(source, load_start, load_end, conf) / "ball_track.jsonl"
+            if not path.exists():
+                continue
+            for det in read_jsonl(path):
+                absolute = det.frame + load_start
+                if core_start <= absolute < core_end and 0 <= absolute - start < total:
+                    ball[absolute - start] = det
+                    found += 1
+        typer.echo(f"ball overlay from stage caches: {found}/{total} frames")
+
+    typer.echo(f"rendering {total} frames of {source} ...")
+    render_streaming(output, source, total, fps, ball, events, cuts, samples,
+                     payload.get("threshold", 0.5), start=start)
+    made = sum(1 for e in events if e.outcome is not None and e.outcome.made)
+    typer.echo(f"wrote {output}  ({len(events)} shots, {made} made / "
+               f"{len(events) - made} missed)")
+
+
 if __name__ == "__main__":
     app()

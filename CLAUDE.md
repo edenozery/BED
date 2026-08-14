@@ -817,8 +817,19 @@ would otherwise be scored against half a window of black.
 shots, an overlap reports them twice -- and that is pinned by unit tests rather than
 inspection.
 
-`--render` requires a single chunk, since the renderer needs every frame in memory. It
-errors rather than silently rendering part of the video.
+**Rendering is a separate command, `bed render`,** and it streams:
+
+    python3 -m bed.cli.__main__ render --analysis outputs/analysis_game7_full.json \
+        --output outputs/game7_shots.mp4
+
+The annotation pass only ever touches frames in order, so unlike analysis it needs no
+random access and holds nothing -- a full game renders in ~4 min at O(1) memory. Keeping it
+separate also means a 56-minute analysis is never re-run just to change the video. The ball
+overlay is reassembled from the per-chunk stage caches, so `--chunk-frames`/`--conf` must
+match the analyze run (or pass `--no-ball`).
+
+`bed analyze --render` still exists for single-chunk runs and errors on multi-chunk ones,
+pointing at `bed render`.
 
 **Stage caching** is keyed `<video stem>_<start>-<end>_c<conf>` under `outputs/cache/`,
 the convention `scripts/locate_shots.py` established, so existing caches are picked up
