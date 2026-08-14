@@ -512,6 +512,10 @@ def analyze(
     no_outcome: bool = typer.Option(False, "--no-outcome", help="Skip made/missed classification"),
     refresh: bool = typer.Option(False, help="Recompute cached stages instead of reusing them"),
     cache_dir: Path = typer.Option(Path("outputs/cache"), help="Where per-video stage caches live"),
+    chunk_frames: int = typer.Option(2500, help="Frames held in RAM at once. A full game "
+                                                "cannot be loaded whole (16685 frames at "
+                                                "1080p is 104 GB), so long videos are "
+                                                "processed in overlapping chunks."),
 ) -> None:
     """Detect ball, rim and scene cuts, then find every shot and call it made or missed.
 
@@ -522,10 +526,17 @@ def analyze(
     Needs PYTORCH_ENABLE_MPS_FALLBACK=1 on Apple Silicon (SlowFast's 3D max-pool has no
     MPS kernel).
 
+    Long videos are split into chunks of `--chunk-frames`, each loaded with 8 s of extra
+    context on both sides but owning only its core range, so every event is reported once
+    and always by a chunk that had full context around it. Rendering is only supported for
+    single-chunk runs, since the renderer needs every frame in memory.
+
     `--detector kinematic` selects the older route that finds shots from ball kinematics
     plus rim arrivals instead of the release model. It is less accurate at timing but has
     no dependency on the release checkpoint; see scripts/locate_shots.py.
     """
+    import time
+
     from bed.pipeline import events as ev
     from bed.pipeline import stages
 
@@ -534,61 +545,119 @@ def analyze(
             "Only --detector release is wired into `bed analyze`. The kinematic route "
             "still lives in scripts/locate_shots.py; run it directly.")
 
-    typer.echo(f"loading {video} ...")
-    ctx = stages.load_frames(video, start=start, end=end, cache_root=cache_dir, conf=conf)
-    typer.echo(f"  {len(ctx)} frames @ {ctx.fps:.2f} fps   cache {ctx.cache}")
+    total_frames, probe_fps, width, height = stages.video_info(video)
+    stop = total_frames if end is None else min(end, total_frames)
+    overlap = int(stages.CHUNK_OVERLAP_SEC * probe_fps)
+    chunks = stages.plan_chunks(start, stop, chunk_frames, overlap)
+    per_chunk_gb = chunk_frames * width * height * 3 / 1e9
+    typer.echo(f"{video}: {total_frames} frames, {width}x{height} @ {probe_fps:.2f} fps")
+    typer.echo(f"analyzing [{start}, {stop}) in {len(chunks)} chunk(s) of <= {chunk_frames} "
+               f"frames (~{per_chunk_gb:.1f} GB each, {overlap} frames overlap)")
+    if render and len(chunks) > 1:
+        raise typer.BadParameter(
+            f"--render needs all frames in memory but this run is {len(chunks)} chunks. "
+            f"Render a sub-range instead, e.g. --start/--end within {chunk_frames} frames.")
 
-    typer.echo("ball detection + tracking ...")
-    track = stages.ball_by_frame(ctx, conf=conf, refresh=refresh)
-    resolved = sum(1 for d in track if d is not None)
-    typer.echo(f"  ball resolved in {resolved}/{len(ctx)} frames ({resolved / max(1, len(ctx)):.0%})")
+    started = time.time()
+    all_events, all_curve, all_cuts = [], [], []
+    detector_model = outcome_model = None
+    resolved_total = frames_total = 0
 
-    cuts = stages.scene_cuts(ctx, refresh=refresh)
-    typer.echo(f"scene cuts: {cuts}")
+    for index, (load_start, load_end, core_start, core_end) in enumerate(chunks, 1):
+        chunk_started = time.time()
+        typer.echo(f"\n[chunk {index}/{len(chunks)}] frames {load_start}-{load_end} "
+                   f"(owns {core_start}-{core_end})")
+        ctx = stages.load_frames(video, start=load_start, end=load_end,
+                                 cache_root=cache_dir, conf=conf)
+        offset = load_start   # ctx frame indices are chunk-relative
 
-    typer.echo("scanning for releases ...")
-    releases, plan, probs = ev.detect_releases(
-        ctx, threshold=threshold, min_consecutive=min_consecutive, placement=placement,
-        refresh=refresh,
-        progress=lambda n, total: typer.echo(f"  {n}/{total}") if n % 160 == 0 else None)
-    typer.echo(f"  {len(releases)} releases: {[r.frame for r in releases]}")
+        track = stages.ball_by_frame(ctx, conf=conf, refresh=refresh)
+        resolved = sum(1 for d in track if d is not None)
+        resolved_total += resolved
+        frames_total += len(ctx)
+        cuts = [c + offset for c in stages.scene_cuts(ctx, refresh=refresh)]
+        all_cuts.extend(cuts)
+        typer.echo(f"  ball {resolved}/{len(ctx)} ({resolved / max(1, len(ctx)):.0%})   "
+                   f"cuts {cuts}")
 
-    shot_events = [ev.ShotEvent(release=r) for r in releases]
-    if not no_outcome and releases:
-        typer.echo("classifying made / missed ...")
+        if detector_model is None:
+            detector_model = ev.ReleaseDetector()
+        releases, plan, probs = ev.detect_releases(
+            ctx, threshold=threshold, min_consecutive=min_consecutive,
+            placement=placement, detector=detector_model, refresh=refresh)
+        all_curve.extend({"frame": int(c) + offset, "prob": round(float(p), 4)}
+                         for (c, _a), p in zip(plan, probs))
 
-        def report(n, total, event):
-            outcome = event.outcome
-            if outcome is None:
-                typer.echo(f"  {event.release.frame:>6}  too close to the end of the video")
-                return
-            flight = outcome.resolution_time - event.release.time
-            typer.echo(f"  {event.release.frame:>6}  {'MADE' if outcome.made else 'MISSED':<7}"
-                       f"p={outcome.probability:.3f}  resolved {outcome.resolution_time:.2f}s"
-                       f"  flight {flight:.2f}s  edge {outcome.edge_strength:.2f}"
-                       + ("" if outcome.timing_reliable else "  [timing contaminated]"))
+        # own only the core range, so overlap regions are not double-reported
+        owned = [r for r in releases if core_start <= r.frame + offset < core_end]
+        typer.echo(f"  {len(owned)} release(s) owned "
+                   f"{[r.frame + offset for r in owned]}"
+                   + (f"  ({len(releases) - len(owned)} in overlap, left to a neighbour)"
+                      if len(releases) != len(owned) else ""))
 
-        shot_events = ev.classify_outcomes(ctx, releases, refresh=refresh, progress=report)
-        made = sum(1 for e in shot_events if e.outcome is not None and e.outcome.made)
-        scored = sum(1 for e in shot_events if e.outcome is not None)
-        typer.echo(f"  {made} made / {scored - made} missed over {scored} shots")
+        chunk_events = [ev.ShotEvent(release=r) for r in owned]
+        if not no_outcome and owned:
+            if outcome_model is None:
+                from bed.shot_classification.outcome import ShotOutcomeClassifier
+
+                outcome_model = ShotOutcomeClassifier()
+            chunk_events = ev.classify_outcomes(ctx, owned, classifier=outcome_model,
+                                                refresh=refresh)
+
+        for event in chunk_events:
+            event.release.frame += offset
+            event.release.time = event.release.frame / ctx.fps
+            event.release.run = [event.release.run[0] + offset, event.release.run[1] + offset]
+            if event.outcome is not None:
+                event.outcome.resolution_frame += offset
+                event.outcome.resolution_time = event.outcome.resolution_frame / ctx.fps
+                event.outcome.curve_frames = [f + offset for f in event.outcome.curve_frames]
+                flight = event.outcome.resolution_time - event.release.time
+                typer.echo(f"    {event.release.frame:>6}  "
+                           f"{'MADE' if event.outcome.made else 'MISSED':<7}"
+                           f"p={event.outcome.probability:.3f}  flight {flight:.2f}s  "
+                           f"edge {event.outcome.edge_strength:.2f}"
+                           + ("" if event.outcome.timing_reliable else "  [contaminated]"))
+        all_events.extend(chunk_events)
+        fps_rate = len(ctx) / max(1e-9, time.time() - chunk_started)
+        typer.echo(f"  chunk done in {time.time() - chunk_started:.1f}s "
+                   f"({fps_rate:.1f} frames/s)")
+        del ctx, track
+
+    elapsed = time.time() - started
+    all_events.sort(key=lambda e: e.release.frame)
+    scored = [e for e in all_events if e.outcome is not None]
+    made = sum(1 for e in scored if e.outcome.made)
+    typer.echo(f"\n{'=' * 60}")
+    typer.echo(f"{len(all_events)} shots   {made} made / {len(scored) - made} missed")
+    typer.echo(f"ball resolved in {resolved_total}/{frames_total} chunk-frames")
+    video_minutes = (stop - start) / probe_fps / 60
+    typer.echo(f"total {elapsed / 60:.1f} min for {stop - start} frames "
+               f"({(stop - start) / max(1e-9, elapsed):.1f} output frames/s; "
+               f"{frames_total / max(1e-9, elapsed):.1f} incl. chunk overlap)")
+    typer.echo(f"{elapsed / 60 / max(1e-9, video_minutes):.1f} min of compute per minute "
+               f"of video ({video_minutes:.1f} min of footage)")
 
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps({
-        "video": str(video), "frames": len(ctx), "fps": ctx.fps,
-        "start": start, "end": end, "detector": detector, "placement": placement,
+        "video": str(video), "frames": stop - start, "fps": probe_fps,
+        "start": start, "end": stop, "detector": detector, "placement": placement,
         "threshold": threshold, "min_consecutive": min_consecutive,
-        "scene_cuts": cuts,
-        "curve": [{"frame": int(c), "prob": round(float(p), 4)}
-                  for (c, _a), p in zip(plan, probs)],
-        "shots": [e.to_dict() for e in shot_events],
+        "chunks": len(chunks), "seconds": round(elapsed, 1),
+        "scene_cuts": sorted(set(all_cuts)),
+        "curve": all_curve,
+        "shots": [e.to_dict() for e in all_events],
     }, indent=1))
     typer.echo(f"wrote {output}")
 
     if render:
         from bed.pipeline.render import render_analysis
 
-        render_analysis(render, ctx, track, shot_events, cuts, plan, probs, threshold)
+        ctx = stages.load_frames(video, start=start, end=stop, cache_root=cache_dir, conf=conf)
+        plan = [(c["frame"], 0) for c in all_curve]
+        probs = np.array([c["prob"] for c in all_curve])
+        render_analysis(render, ctx, stages.ball_by_frame(ctx, conf=conf), all_events,
+                        sorted(set(all_cuts)), plan, probs, threshold)
         typer.echo(f"wrote {render}")
 
 

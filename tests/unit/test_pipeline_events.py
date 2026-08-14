@@ -9,7 +9,7 @@ import pytest
 
 from bed.pipeline.events import (DEFAULT_MIN_CONSECUTIVE, DEFAULT_PLACEMENT, PLACEMENTS,
                                  Release, place_in_run, releases_from_curve, runs_above)
-from bed.pipeline.stages import cache_key
+from bed.pipeline.stages import cache_key, plan_chunks
 
 
 def test_cache_key_matches_the_legacy_script_convention():
@@ -115,6 +115,37 @@ def test_windows_are_grouped_by_segment_so_runs_never_span_a_scene_cut():
 def test_shipped_defaults_are_the_documented_ones():
     assert DEFAULT_PLACEMENT == "middle"
     assert DEFAULT_MIN_CONSECUTIVE == 5
+
+
+def test_short_range_needs_no_chunking():
+    assert plan_chunks(0, 900, 2500, 240) == [(0, 900, 0, 900)]
+
+
+def test_chunk_cores_tile_the_range_exactly_once():
+    """Every frame must be owned by exactly one chunk: a gap loses shots, an overlap
+    reports them twice. Checked on a real full-game length."""
+    chunks = plan_chunks(0, 16685, 2500, 240)
+    cores = [(core_start, core_end) for _ls, _le, core_start, core_end in chunks]
+    assert cores[0][0] == 0 and cores[-1][1] == 16685
+    for (_a, end), (start, _b) in zip(cores, cores[1:]):
+        assert end == start, "chunk cores must be contiguous with no gap or overlap"
+
+
+def test_chunks_load_context_around_their_core():
+    """A chunk must see `overlap` frames beyond its core on each side, so an event at the
+    boundary is analyzed with the same information it would have mid-chunk. The binding
+    constraint is the made/missed window, which starts 5.2 s before the release."""
+    overlap = 240
+    for load_start, load_end, core_start, core_end in plan_chunks(0, 16685, 2500, overlap):
+        if core_start > 0:
+            assert core_start - load_start >= overlap
+        if core_end < 16685:
+            assert load_end - core_end >= overlap
+
+
+def test_chunk_too_small_for_its_overlap_is_rejected():
+    with pytest.raises(ValueError, match="too small for overlap"):
+        plan_chunks(0, 10000, 400, 240)
 
 
 def test_release_serialises_with_stable_rounding():

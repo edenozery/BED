@@ -39,6 +39,57 @@ def cache_key(video: Path, start: int, end: Optional[int], conf: float) -> str:
     return f"{Path(video).stem}_{start}-{end}_c{conf}"
 
 
+#: Frames of context a chunk must carry on each side so an event near its boundary is
+#: analyzed with the same information it would have mid-chunk. The binding constraint is
+#: the made/missed model: its window starts 5.2 s BEFORE the release, and it searches 4 s
+#: forward plus ~1.8 s to place the label window. 8 s each way covers both with margin.
+CHUNK_OVERLAP_SEC = 8.0
+
+
+def video_info(video: Path):
+    """(frame_count, fps, width, height) without decoding the whole file."""
+    import cv2
+
+    cap = cv2.VideoCapture(str(video))
+    try:
+        return (int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), cap.get(cv2.CAP_PROP_FPS) or 30.0,
+                int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+    finally:
+        cap.release()
+
+
+def frames_per_gb(width: int, height: int) -> int:
+    return max(1, int(1e9 / (width * height * 3)))
+
+
+def plan_chunks(start: int, end: int, chunk_frames: int, overlap: int):
+    """Split `[start, end)` into `(load_start, load_end, core_start, core_end)` chunks.
+
+    Each chunk is *loaded* with `overlap` frames of context on both sides but only *owns*
+    events inside its core range, so an event is reported exactly once and always by a
+    chunk that had full context around it. The first and last chunks own out to the ends,
+    where no more context exists to be had.
+    """
+    if end - start <= chunk_frames:
+        return [(start, end, start, end)]
+    core = chunk_frames - 2 * overlap
+    if core <= 0:
+        raise ValueError(f"chunk_frames={chunk_frames} too small for overlap={overlap}")
+    chunks = []
+    core_start = start
+    while core_start < end:
+        core_end = min(core_start + core, end)
+        load_start = max(start, core_start - overlap)
+        load_end = min(end, core_end + overlap)
+        chunks.append((load_start, load_end,
+                       start if not chunks else core_start,
+                       end if core_end >= end else core_end))
+        if core_end >= end:
+            break
+        core_start = core_end
+    return chunks
+
+
 @dataclass
 class VideoContext:
     """A video plus everything the event stages need from it, resolved lazily."""
@@ -58,9 +109,10 @@ def load_frames(video: Path, start: int = 0, end: Optional[int] = None,
     """Decode `[start, end)` into memory and prepare the cache directory.
 
     Frames are held in RAM because every downstream stage crops from them repeatedly and
-    re-decoding per stage dominated runtime. At 1280x720 that is ~2.6 MB/frame, so a
-    2000-frame clip costs ~5 GB -- fine for the highlight-length footage this is used on,
-    and the reason `end` exists.
+    re-decoding per stage dominated runtime. That caps how much video one context can
+    cover: at 1920x1080 a frame is 6.2 MB, so a full 16685-frame game would need 104 GB.
+    `bed analyze` therefore splits long videos into overlapping chunks (see
+    `plan_chunks`); this function is the per-chunk loader, not a whole-game loader.
     """
     from bed.common.video_io import VideoReader
 

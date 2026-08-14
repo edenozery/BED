@@ -799,6 +799,27 @@ video.
 `__init__.py` and every orchestration path lived in `scripts/` -- two of which hardcoded
 one video's cache directory and could not run on anything else.
 
+### Memory: a full game does not fit, so `bed analyze` chunks
+
+Every stage crops from frames repeatedly, so `load_frames` holds them in RAM. At 1920x1080
+a frame is 6.2 MB, so the **16685-frame game7 would need 104 GB against 52 GB of machine
+memory**. Long videos are therefore split into chunks of `--chunk-frames` (default 2500,
+~15.6 GB at 1080p).
+
+Each chunk is *loaded* with `CHUNK_OVERLAP_SEC = 8 s` of extra context on both sides but
+*owns* only its core range, so an event is reported exactly once and always by a chunk that
+had full context around it. **The binding constraint on the overlap is the made/missed
+model, not the release model**: its window starts 5.2 s BEFORE the release and it searches
+4 s forward plus ~1.8 s to place the label window. A shot detected 1 s from a chunk edge
+would otherwise be scored against half a window of black.
+
+`plan_chunks` guarantees the cores tile the range exactly once -- a gap silently loses
+shots, an overlap reports them twice -- and that is pinned by unit tests rather than
+inspection.
+
+`--render` requires a single chunk, since the renderer needs every frame in memory. It
+errors rather than silently rendering part of the video.
+
 **Stage caching** is keyed `<video stem>_<start>-<end>_c<conf>` under `outputs/cache/`,
 the convention `scripts/locate_shots.py` established, so existing caches are picked up
 rather than recomputed. Re-running with different event thresholds costs only the model
