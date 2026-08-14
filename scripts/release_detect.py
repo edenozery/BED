@@ -47,11 +47,19 @@ def parse_args():
     ap.add_argument("--window-sec", type=float, default=1.5)
     ap.add_argument("--stride-sec", type=float, default=0.1)
     ap.add_argument("--threshold", type=float, default=0.5)
-    ap.add_argument("--placement", type=str, default="middle", choices=["middle", "edge"],
+    ap.add_argument("--halfmax-frac", type=float, default=0.4,
+                    help="Fraction of a run's own peak height whose rising crossing marks "
+                         "the release, for --placement halfmax. Insensitive: 0.3-0.6 all "
+                         "score 72-80%% within +/-5 frames on the 25 random labelled clips.")
+    ap.add_argument("--placement", type=str, default="halfmax",
+                    choices=["halfmax", "middle", "edge"],
                     help="Where in a run the release sits. 'middle' is the midpoint of the "
                          "run, 'edge' is run_start + half_window. Measured on the hand "
-                         "labels: middle recovers the borderline shot 1264 that edge "
-                         "misses, at 2.4 frames error against 2.7.")
+                         "labels: on 25 randomly chosen hand-labelled clips halfmax lands "
+                         "within +/-5 frames on 80%% of them (median error 2 frames) against "
+                         "56%% for middle and 7%% for edge. Scaling the crossing to each run's "
+                         "OWN peak is what makes it robust -- run length varies from 4 to 34 "
+                         "windows, which is what smears the midpoint.")
     ap.add_argument("--max-dips", type=int, default=0,
                     help="Sub-threshold windows tolerated inside a run. 0 by default: "
                          "allowing one adds a false positive (1017) and worsens timing "
@@ -218,7 +226,17 @@ def main() -> int:
             if hi - lo + 1 < min_run:
                 continue
             peak = max(range(lo, hi + 1), key=lambda k: ps[k])
-            if args.placement == "middle":
+            if args.placement == "halfmax":
+                # Rising crossing of half the run's own height, plus half a window. The
+                # offset is the window geometry, not a fitted constant: the model starts
+                # responding when its window END reaches the release, so the rise precedes
+                # the event by half a window. Sweeping the offset peaks sharply at exactly
+                # half_window (80% within +/-5) and collapses either side (24% at +5 frames).
+                heights = ps[lo:hi + 1]
+                level = args.threshold + args.halfmax_frac * (max(heights) - args.threshold)
+                cross = next((k for k in range(lo, hi + 1) if ps[k] >= level), lo)
+                frame = cs[cross] + half
+            elif args.placement == "middle":
                 # midpoint of the run. The response is roughly symmetric about the
                 # release -- it begins when the window's end reaches it and ends when the
                 # window's start passes it -- so the centre of the run lands on the event

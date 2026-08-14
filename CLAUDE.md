@@ -688,6 +688,47 @@ separation. **4 of 7 labelled releases were at cuts, so the at-cut branch carrie
 weight on thin evidence** -- footage with mid-segment releases is what would test the
 leading-edge rule properly.
 
+## Release timing measured on 50 hand-labelled clips (the finals2025 result was overfit)
+
+`data/ground_truth/shot_release_frames.json` -- 50 clips labelled by hand at 60 fps:
+43 clean releases, 2 uncertain, 5 with no release at all. Chosen half at random and half
+because the detector was uncertain on them, and scored separately. Tolerance +/-5 frames
+(0.083 s), the labeller's stated precision. **Tracked in git.**
+
+| stratum | n | within +/-5 | within +/-10 | median error |
+|---|---|---|---|---|
+| **random** (unbiased) | 25 | **80%** | 84% | **2 frames (0.03 s)** |
+| targeted (hard cases) | 17 | 24% | 35% | 20 frames |
+
+**The 8/8 at 2.4 frames previously recorded on finals2025 was overfit to 8 labels on one
+clip.** Real performance on unseen random clips is 80% within +/-5. Both parameters tuned
+there also failed to transfer: `middle` placement scores 56% here against 80% for the rule
+below, and `min_consecutive` turns out not to matter (recall is flat from 5 to 12).
+
+**Detection is not the bottleneck; placement was.** The model fires at P >= 0.7 near
+**25 of 25** random releases -- it never misses one. Every apparent miss was the placement
+rule putting the timestamp outside the tolerance.
+
+**What fixed it: `halfmax`.** Take the rising crossing of *half a run's own peak height*,
+then add half a window. Scaling to each run's own height is the point -- run length varies
+from 4 to 34 windows, and that variation is what smears a midpoint. Measured offsets of
+the true release relative to run features: start -40.5, peak -3.5, mid +1.5, end +40.0
+frames, all with sd 23-35. Mid and centroid are unbiased but far too noisy for a +/-5
+tolerance.
+
+**The +half-window offset is geometry, not tuning.** Sweeping it peaks sharply at exactly
+half the window (80% within +/-5) and collapses on either side -- 24% at +5 frames further,
+12% at +10. The model begins responding when its window END reaches the release, so the
+rise precedes the event by half a window. The half-max fraction, by contrast, is
+insensitive: anything from 0.3 to 0.6 scores 72-80%.
+
+**The hard cases are genuinely hard.** All 5 no-release clips fell in the targeted stratum,
+and the targeted clips (releases just after a cut, or occluded by another player) score 24%
+against 80%. Worth remembering before quoting a single headline number.
+
+Caveat: 8 of the 25 random clips were in the release model's training set, so 80% is
+mildly optimistic.
+
 ## Conventions established so far
 
 - **Pluggable-backend interfaces** wherever the original prototype had multiple

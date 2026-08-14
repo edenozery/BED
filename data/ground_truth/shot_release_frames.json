@@ -1,0 +1,352 @@
+{
+ "6671_cropped": {
+  "frame": 101,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "5889_cropped": {
+  "frame": 236,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "1343_cropped": {
+  "frame": 179,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "6170_cropped": {
+  "frame": 86,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "4287_cropped": {
+  "frame": 103,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "4069_cropped": {
+  "frame": 149,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "1525_cropped": {
+  "frame": 155,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "913_cropped": {
+  "frame": 253,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "5037_cropped": {
+  "frame": 232,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "801_cropped": {
+  "frame": 142,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "1913_cropped": {
+  "frame": 215,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "1868_cropped": {
+  "frame": 109,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "5676_cropped": {
+  "frame": 118,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "1035_cropped": {
+  "frame": 130,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "2194_cropped": {
+  "frame": 98,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "725_cropped": {
+  "frame": 167,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "451_cropped": {
+  "frame": 125,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "4057_cropped": {
+  "frame": 110,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "1510_cropped": {
+  "frame": 208,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "2188_cropped": {
+  "frame": 251,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "6407_cropped": {
+  "frame": 215,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "6094_cropped": {
+  "frame": 140,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "4253_cropped": {
+  "frame": 97,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "3202_cropped": {
+  "frame": 41,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "2632_cropped": {
+  "frame": 215,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "random",
+  "why": null
+ },
+ "617_cropped": {
+  "frame": 47,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "cut inside the clip"
+ },
+ "662_cropped": {
+  "frame": null,
+  "certain": false,
+  "kind": "none",
+  "stratum": "targeted",
+  "why": "no qualifying run"
+ },
+ "3816_cropped": {
+  "frame": 77,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "no qualifying run"
+ },
+ "961_cropped": {
+  "frame": null,
+  "certain": false,
+  "kind": "none",
+  "stratum": "targeted",
+  "why": "run only just long enough"
+ },
+ "6647_cropped": {
+  "frame": 8,
+  "certain": false,
+  "kind": "uncertain",
+  "stratum": "targeted",
+  "why": "no qualifying run"
+ },
+ "3074_cropped": {
+  "frame": 41,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "multiple qualifying runs"
+ },
+ "1694_cropped": {
+  "frame": 226,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "multiple qualifying runs"
+ },
+ "2881_cropped": {
+  "frame": 104,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "cut inside the clip"
+ },
+ "6313_cropped": {
+  "frame": 304,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "cut inside the clip"
+ },
+ "1836_cropped": {
+  "frame": 62,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "cut inside the clip"
+ },
+ "3951_cropped": {
+  "frame": 239,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "cut inside the clip"
+ },
+ "1696_cropped": {
+  "frame": 301,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "run only just long enough"
+ },
+ "486_cropped": {
+  "frame": 287,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "run only just long enough"
+ },
+ "1701_cropped": {
+  "frame": 182,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "cut inside the clip"
+ },
+ "162_cropped": {
+  "frame": null,
+  "certain": false,
+  "kind": "none",
+  "stratum": "targeted",
+  "why": "no qualifying run"
+ },
+ "4573_cropped": {
+  "frame": 82,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "cut inside the clip"
+ },
+ "4006_cropped": {
+  "frame": 304,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "no qualifying run"
+ },
+ "4792_cropped": {
+  "frame": 17,
+  "certain": false,
+  "kind": "uncertain",
+  "stratum": "targeted",
+  "why": "no qualifying run"
+ },
+ "6687_cropped": {
+  "frame": 65,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "cut inside the clip"
+ },
+ "2166_cropped": {
+  "frame": 131,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "cut inside the clip"
+ },
+ "2269_cropped": {
+  "frame": 29,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "cut inside the clip"
+ },
+ "4288_cropped": {
+  "frame": 55,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "cut inside the clip"
+ },
+ "3209_cropped": {
+  "frame": null,
+  "certain": false,
+  "kind": "none",
+  "stratum": "targeted",
+  "why": "no qualifying run"
+ },
+ "5197_cropped": {
+  "frame": 20,
+  "certain": true,
+  "kind": "clean",
+  "stratum": "targeted",
+  "why": "run only just long enough"
+ },
+ "42_cropped": {
+  "frame": null,
+  "certain": false,
+  "kind": "none",
+  "stratum": "targeted",
+  "why": "no qualifying run"
+ }
+}
