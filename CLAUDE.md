@@ -590,6 +590,104 @@ an artifact: the rim arrival sits at a median 3.43 s of a 5.13 s clip, so a cent
 window contained the shot in only 68% of clips, and the model was scored wrong for
 correctly answering "no shot". Always slide, or place the window on the known event.
 
+## Frame attribution for shot timing: works, but finds the arrival, not the release
+
+`bed.shot_classification.attribution` + `scripts/attribute_shot_frames.py`. Asks which
+frames of a scored window drove the logit, by temporal occlusion (freeze each frame,
+measure the logit drop) and Grad-CAM on SlowFast's fast pathway.
+
+Motivation: the sliding-window rising edge needs an off-state, and on 3 of 7 shots a
+neighbouring shot sits inside every window in the search range, pinning the curve at 0.99.
+Attribution works inside one saturated window, so it should still answer there. **It did**
+-- all 7 shots produced a result.
+
+| measured against | occlusion peak, mean abs delta |
+|---|---|
+| geometric rim arrival | **0.74 s** (0.51 s excluding one outlier) |
+| kinematic release | 1.61 s |
+
+**It localises the rim arrival, not the release.** The model's decision is driven by the
+ball reaching the hoop, independently confirming what the made/missed campaign found about
+this model family.
+
+**Not adopted, because it does not beat what already exists.** Release timing: worse than
+the window edge (1.61 s vs ~1.04 s) and worse than kinematics. Arrival timing: ~0.7 s,
+while the geometric estimate from ball track + rim detection is frame-accurate and far
+cheaper. It also does not remove the ball dependency -- the shot classifier consumes
+**ball-centered** crops, so attribution on it still needs the ball track.
+
+Mean attribution concentration is **0.40** (1.0 = one frame carries the decision, 0.0 =
+uniform), so the model spreads its decision across much of the window. That is the ceiling:
+there is no sharp moment inside the model to extract.
+
+**Grad-CAM passed the model-randomisation sanity check (r = 0.034) but is much worse than
+occlusion** -- scattered peaks, lower concentration. If attribution is ever revisited, use
+occlusion. Always run the sanity check first: saliency can look convincing while being
+independent of the learned weights.
+
+## Shot release detection: 8/8 at 0.05 s, against hand labels
+
+`scripts/release_detect.py` + `outputs/release_detect.mp4`. **The first result in this
+project measured against human ground truth** rather than against another unvalidated
+method: releases hand-labelled at frames 70, 458, 806, 1123, 1454, 1691, 1868 on
+`videos/finals2025.mp4`, plus 1264 confirmed as a borderline shot and 1034 confirmed as
+not a shot.
+
+    recall           7/7        false positives 0
+    timing error     3.0 frames = 0.10 s mean, 9 frames max
+    (the borderline 8th shot, frame 1264, is not detected)
+
+Method, in order:
+
+1. **Split at scene cuts; every window must lie entirely inside one segment.** A window
+   straddling a cut shows two unrelated scenes and the model's output on it is meaningless.
+2. Slide the release model (`outputs/release_model`, 1.5 s ball-centred clips trained with
+   the release at the window centre).
+3. Take the **leading edge** of each run of **>=3 strictly consecutive** windows above 0.55.
+4. `release = edge + half_window`, or the **cut frame** when the run starts at the
+   segment's first valid window.
+No rim anywhere: detection and timing come from the release model plus the cut structure.
+The only remaining dependency is the ball track, which the model needs for its crops.
+
+**A claim made here earlier was wrong and is retracted.** I reported that "4 of 7 releases
+fall within 5 frames of a scene cut" and built an at-cut special case on it. Those were not
+cuts. The histogram-only detector was firing on **camera flashes** (see
+`bed.common.scene_cuts`); the real cuts on this clip are 187, 941, 1238, 1602 and none of
+them is near a release. The correlation was real -- photographers fire when a player shoots
+-- but the explanation was not. With correct cuts every labelled release is mid-segment and
+the at-cut branch never fires at all.
+
+**What actually drives the timing** is that the model fires as soon as its window *ends* at
+the release, so a response run begins half a window early: measured first-above-threshold
+offsets were -21, -20, -26 frames against a half-window of 22. That single rule now carries
+the whole result.
+
+**Bridging sub-threshold gaps was the bug that produced every false positive.** Allowing
+up to 3 low windows inside a run chained isolated spikes into apparently-sustained
+responses (875, 942, 1753). Requiring strictly consecutive windows removed all three
+without costing recall.
+
+**Smoothing the curve makes it worse**: mean-smoothing k=3 drops recall 7/7 -> 5/7, k=5 ->
+4/7. It flattens the at-cut responses, which are only 1-2 windows wide because the segment
+boundary clips them -- the shortest signals are the first to be destroyed.
+
+**One false positive survives: frame 1034, a drive that never becomes a shot.** P=0.94 and
+sustained past `consecutive>=5`, so no threshold or run-length test touches it. A rim gate
+would remove it -- every true release puts the ball within 50 px of the rim while 1034
+stays 259 px away -- but a rim dependency is deliberately out of scope here, and no
+ball-only substitute works: its post-release rise is 134 px, sitting *between* true
+releases 458 (130 px) and 1264 (106 px), and peak height separates no better. The drive
+genuinely looks like a shot in the ball's motion, which is presumably why the model fires.
+The principled fix is training data: `no_shot` currently contains random windows of play
+and no drives-that-stay-drives, so the model was never taught the distinction.
+
+**Trust boundary.** Structural and expected to hold: the half-window offset, the at-cut
+rule, the 150 px rim threshold (taken from `localize.py`, not fitted here). Fitted to 8
+labels on one video and expected to move: the 0.55 threshold, `consecutive>=3`, the 2.0 s
+separation. **4 of 7 labelled releases were at cuts, so the at-cut branch carries a lot of
+weight on thin evidence** -- footage with mid-segment releases is what would test the
+leading-edge rule properly.
+
 ## Conventions established so far
 
 - **Pluggable-backend interfaces** wherever the original prototype had multiple

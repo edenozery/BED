@@ -75,12 +75,13 @@ def clip_id(stem: str) -> int:
     return int(digits) if digits else -1
 
 
-def predecode(clips_root: Path, cache_dir: Path, num_frames: int, resize: int) -> dict:
+def predecode(clips_root: Path, cache_dir: Path, num_frames: int, resize: int,
+              class_dirs=(("made", 1), ("missed", 0))) -> dict:
     """Decode every clip once to a uint8 (T, H, W, 3) array on disk. Resumable."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     index = {}
     todo = []
-    for class_dir, label in (("made", 1), ("missed", 0)):
+    for class_dir, label in class_dirs:
         for clip in sorted((clips_root / class_dir).glob("*.mp4")):
             out = cache_dir / f"{clip.stem}.npy"
             index[clip.stem] = (out, label)
