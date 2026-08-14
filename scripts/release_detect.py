@@ -46,7 +46,22 @@ def parse_args():
     ap.add_argument("--checkpoint", type=Path, default=Path("outputs/release_model/s0/best_model.pt"))
     ap.add_argument("--window-sec", type=float, default=1.5)
     ap.add_argument("--stride-sec", type=float, default=0.1)
-    ap.add_argument("--threshold", type=float, default=0.55)
+    ap.add_argument("--threshold", type=float, default=0.5)
+    ap.add_argument("--placement", type=str, default="middle", choices=["middle", "edge"],
+                    help="Where in a run the release sits. 'middle' is the midpoint of the "
+                         "run, 'edge' is run_start + half_window. Measured on the hand "
+                         "labels: middle recovers the borderline shot 1264 that edge "
+                         "misses, at 2.4 frames error against 2.7.")
+    ap.add_argument("--max-dips", type=int, default=0,
+                    help="Sub-threshold windows tolerated inside a run. 0 by default: "
+                         "allowing one adds a false positive (1017) and worsens timing "
+                         "2.4 -> 3.0 frames without recovering anything, because the "
+                         "midpoint already averages away the curve's jumpiness.")
+    ap.add_argument("--smooth-k", type=int, default=0,
+                    help="Moving-average width over the curve before thresholding. OFF by "
+                         "default: it helps the 'edge' placement (2.7 -> 2.1 frames) but "
+                         "HURTS 'middle' (2.4 -> 3.3), since a midpoint already averages "
+                         "the whole run and smoothing only blurs its endpoints.")
     ap.add_argument("--edge-tol-sec", type=float, default=0.9,
                     help="A peak this close to a segment's first valid window means the "
                          "release happened at the cut, before any window could centre on it")
@@ -57,7 +72,7 @@ def parse_args():
                          "detection and timing are meant to come from the release model "
                          "alone, without any rim dependency.")
     ap.add_argument("--rim-lookahead-sec", type=float, default=2.5)
-    ap.add_argument("--min-consecutive", type=int, default=6,
+    ap.add_argument("--min-consecutive", type=int, default=5,
                     help="Windows that must be consecutively above threshold for a "
                          "mid-segment run. At-cut runs are exempt: they are clipped by the "
                          "segment boundary and are only 1-2 windows wide by construction. "
@@ -71,6 +86,15 @@ def parse_args():
     ap.add_argument("--render", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=Path("outputs/release_detect.json"))
     return ap.parse_args()
+
+
+def _smooth_curve(values, k: int):
+    """Moving average over the probability curve, edge-padded so length is preserved."""
+    if k and k > 1:
+        a = np.asarray(values, dtype=float)
+        pad = np.pad(a, (k // 2, k // 2), mode="edge")
+        return np.convolve(pad, np.ones(k) / k, mode="valid")[:len(a)]
+    return np.asarray(values, dtype=float)
 
 
 def main() -> int:
@@ -167,19 +191,16 @@ def main() -> int:
     for a, b in segments:
         sel = by_segment.get(a)
         if not sel:
-            # No window fits (frame 1123 sits in a 0.23s segment). A cut is itself a
-            # release prior, so score the boundary from the next segment's opening run.
-            following = [seg for seg in segments if seg[0] >= b]
-            if following and a > 0:
-                nxt = by_segment.get(following[0][0]) or []
-                if nxt and nxt[0][1] >= args.threshold:
-                    candidates.append({"frame": a, "prob": float(nxt[0][1]),
-                                       "at_cut": True, "segment": [a, b],
-                                       "reason": "short segment; next segment opens high"})
+            # Segment too short for any window. Nothing can be measured here, so nothing
+            # is reported. An earlier version proposed the CUT itself as a release, which
+            # only ever made sense while the "cuts" were mis-detected camera flashes that
+            # happened to coincide with releases; with real cuts no labelled release is at
+            # a boundary and the branch produced a false positive at cut 941.
             continue
 
         cs = [c for c, _p in sel]
-        ps = [p for _c, p in sel]
+        ps_raw = [p for _c, p in sel]
+        ps = _smooth_curve(ps_raw, args.smooth_k)
         first_valid = cs[0]
 
         runs, i = [], 0
@@ -194,18 +215,22 @@ def main() -> int:
             i = j
 
         for lo, hi in runs:
-            at_cut = (cs[lo] == first_valid and a > 0)
-            # A run clipped by the segment boundary cannot be long -- measured, releases
-            # 70 and 458 raise only ONE window above threshold -- so the minimum-length
-            # test applies to mid-segment runs only, where a lone window really is noise.
-            if not at_cut and hi - lo + 1 < min_run:
+            if hi - lo + 1 < min_run:
                 continue
             peak = max(range(lo, hi + 1), key=lambda k: ps[k])
-            frame = a if at_cut else cs[lo] + half
+            if args.placement == "middle":
+                # midpoint of the run. The response is roughly symmetric about the
+                # release -- it begins when the window's end reaches it and ends when the
+                # window's start passes it -- so the centre of the run lands on the event
+                # and is insensitive to jitter at either endpoint.
+                frame = cs[(lo + hi) // 2]
+            else:
+                frame = cs[lo] + half
             candidates.append({"frame": int(frame), "prob": float(ps[peak]),
-                               "at_cut": at_cut, "segment": [a, b],
+                               "at_cut": False, "segment": [a, b],
                                "run": [int(cs[lo]), int(cs[hi])],
-                               "reason": "at cut" if at_cut else "leading edge + half window"})
+                               "run_length": hi - lo + 1,
+                               "reason": f"{args.placement} of a {hi - lo + 1}-window run"})
 
     # ---- rim gate --------------------------------------------------------------------
     # The release model gives detection AND timing on its own, but it fires on some
@@ -303,6 +328,17 @@ def render(args, frames, track, keys, dets, cuts, plan, probs, fps):
     # therefore drew nothing at all. Join consecutive SAMPLES instead, and only when they
     # are adjacent in the same segment so genuine gaps stay gaps.
     samples = sorted((int(c), float(p)) for (c, _a, _b), p in zip(plan, probs))
+    # smoothed curve for display, computed per segment so it never averages across a cut
+    smoothed = {}
+    if args.smooth_k and args.smooth_k > 1:
+        per_seg = {}
+        for (c, sa, _sb), p in zip(plan, probs):
+            per_seg.setdefault(sa, []).append((int(c), float(p)))
+        for sa, items in per_seg.items():
+            items.sort()
+            sm = _smooth_curve([p for _c, p in items], args.smooth_k)
+            smoothed.update({c: float(v) for (c, _p), v in zip(items, sm)})
+    smooth_samples = sorted(smoothed.items())
     # join distance from the samples themselves rather than the caller's stride
     gaps = [b - a for (a, _), (b, _) in zip(samples, samples[1:])]
     max_join = max(4, 2 * int(np.median(gaps))) if gaps else 4
@@ -346,9 +382,19 @@ def render(args, frames, track, keys, dets, cuts, plan, probs, fps):
             if f1 - f0 > max_join:
                 continue
             above = p0 >= args.threshold and p1 >= args.threshold
+            raw_col = (140, 140, 140) if smooth_samples else (235, 235, 235)
             cv2.line(c, (int(f0 * w / total), int(sy + sh * (1 - p0))),
                      (int(f1 * w / total), int(sy + sh * (1 - p1))),
-                     (120, 255, 120) if above else (235, 235, 235), 3 if above else 2)
+                     (120, 255, 120) if (above and not smooth_samples) else raw_col,
+                     3 if (above and not smooth_samples) else 2)
+        # smoothed curve on top, in cyan, since that is what the logic reads when enabled
+        for (f0, p0), (f1, p1) in zip(smooth_samples, smooth_samples[1:]):
+            if f1 - f0 > max_join:
+                continue
+            above = p0 >= args.threshold and p1 >= args.threshold
+            cv2.line(c, (int(f0 * w / total), int(sy + sh * (1 - p0))),
+                     (int(f1 * w / total), int(sy + sh * (1 - p1))),
+                     (120, 255, 120) if above else (255, 220, 100), 3 if above else 2)
         for t in TRUE_RELEASES:
             cv2.line(c, (int(t * w / total), sy), (int(t * w / total), h), TRUTH, 2)
         for f in dframes:
@@ -363,7 +409,8 @@ def render(args, frames, track, keys, dets, cuts, plan, probs, fps):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
         for j, (txt, col) in enumerate([("detected release", DET), ("ground truth", TRUTH),
                                         ("scene cut", CUT),
-                                        ("P(shot) - detection+timing come from this curve alone", (235, 235, 235)),
+                                        ("raw P(shot)", (140, 140, 140) if args.smooth_k > 1 else (235, 235, 235)),
+                                        ("smoothed (used by the logic)" if args.smooth_k > 1 else "used by the logic", (255, 220, 100) if args.smooth_k > 1 else (235, 235, 235)),
                                         ("above threshold", (120, 255, 120))]):
             cv2.putText(c, txt, (20 + j * 360, h - 200), cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2)
         writer.write(c)
