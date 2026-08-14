@@ -112,6 +112,32 @@ def compute_curves(args, labels):
     return out
 
 
+#: Every placement estimator, all reading the same run of consecutive above-threshold
+#: windows. `half` is half the window in frames -- the model starts responding when its
+#: window END reaches the release, so every estimator anchored to the RISING side needs
+#: that offset added, while ones anchored to the run's centre do not.
+PLACEMENTS = ("middle", "halfmax", "centroid", "edge", "start", "peak")
+
+
+def place(cs, ps, i, j, placement, thr, half, halfmax_frac=0.4):
+    """Frame of the release for the run `ps[i:j]`, one estimator per name."""
+    lo, hi = i, j - 1
+    if placement == "middle":                       # midpoint of the run
+        return cs[(lo + hi) // 2]
+    if placement == "peak":                         # highest window
+        return cs[max(range(lo, hi + 1), key=lambda k: ps[k])]
+    if placement == "centroid":                     # probability-weighted centre of mass
+        w = np.asarray(ps[lo:hi + 1], dtype=float)
+        return float(np.average(np.asarray(cs[lo:hi + 1], dtype=float), weights=w))
+    if placement == "halfmax":                      # rising crossing of half the run's own height
+        level = thr + halfmax_frac * (max(ps[lo:hi + 1]) - thr)
+        cross = next((k for k in range(lo, hi + 1) if ps[k] >= level), lo)
+        return cs[cross] + half
+    if placement == "start":                        # raw first above-threshold window
+        return cs[lo]
+    return cs[lo] + half                            # "edge": first window + half a window
+
+
 def detect(curve, thr, minc, placement, half, min_sep_frames):
     by_seg = {}
     for c, a, p in curve["samples"]:
@@ -129,8 +155,8 @@ def detect(curve, thr, minc, placement, half, min_sep_frames):
             while j < len(ps) and ps[j] >= thr:
                 j += 1
             if j - i >= minc:
-                f = cs[(i + j - 1) // 2] if placement == "middle" else cs[i] + half
-                cands.append((int(f), max(ps[i:j])))
+                cands.append((int(round(place(cs, ps, i, j, placement, thr, half))),
+                              max(ps[i:j])))
             i = j
     cands.sort(key=lambda t: -t[1])
     kept = []
@@ -185,7 +211,7 @@ def main() -> int:
     best = None
     print(f"{'place':<8}{'thr':>6}{'minc':>6} | {'RANDOM recall':>14}{'fp':>5}{'err':>7} | "
           f"{'TARGETED recall':>16}{'fp':>5}{'err':>7}")
-    for placement in ("middle", "edge"):
+    for placement in PLACEMENTS:
         for thr in (0.4, 0.5, 0.6, 0.7):
             for minc in (3, 5, 8, 12, 16, 20):
                 r = evaluate(curves, labels, thr, minc, placement, "random")

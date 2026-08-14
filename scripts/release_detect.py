@@ -3,29 +3,29 @@
 
     PYTORCH_ENABLE_MPS_FALLBACK=1 python3 scripts/release_detect.py --render out.mp4
 
-Ground truth (hand-labelled on finals2025.mp4): releases at frames
-70, 458, 806, 1123, 1454, 1691, 1868. Two facts drive the whole design:
+Ground truth: releases hand-labelled on finals2025.mp4 at frames 70, 458, 806, 1123,
+1454, 1691, 1868, and -- the set that actually matters -- 50 hand-labelled clips in
+`data/ground_truth/shot_release_frames.json`.
 
-1. **4 of 7 releases fall within 5 frames of a scene cut.** The broadcast cuts to the
-   shooting camera essentially at the release, so a cut is a strong release prior.
-2. **A release at a cut has no valid centred window.** The model wants the release at the
-   centre of a 1.5 s clip, but such a window spans the cut and mixes two unrelated scenes.
-   Frame 1123 is the extreme case: cuts at 1123 AND 1130 leave a 0.23 s segment where no
-   window fits at all.
+The design, in order:
 
-So the video is split at cuts and every window is required to lie entirely inside one
-segment -- a window straddling a cut is not evaluated, because its content is two
-different scenes and the model's output on it is meaningless.
+1. **Split the video at scene cuts and require every window to lie entirely inside one
+   segment.** A window straddling a cut shows two unrelated scenes, so the model's output
+   on it is meaningless. Use `bed.common.scene_cuts`, which fuses histogram with SSIM --
+   a histogram alone fires on camera flashes, and flashes correlate with releases because
+   photographers shoot when a player does.
+2. **Slide the release model** (1.5 s ball-centred windows, trained with the release at
+   the window centre) and take runs of `--min-consecutive` STRICTLY consecutive windows
+   above `--threshold`. Bridging sub-threshold dips chains isolated spikes into fake runs
+   and was the source of every false positive.
+3. **Place the release inside the run** per `--placement` (default `middle`).
 
-Candidates then come from two places, because a release can sit either at a segment
-boundary or inside a segment:
+No rim, no kinematics: detection and timing both come from the curve. The only remaining
+dependency is the ball track, which the model needs for its crops.
 
-* **each cut**, scored by the model's response at the start of the segment that follows;
-* **each in-segment peak** of the cut-aware curve.
-
-A segment whose response peaks at its earliest valid window is reported at the segment
-START (the release happened at the cut, before any window could be centred on it); one
-that peaks later is reported at the peak.
+An earlier version had an "at-cut" special case built on the claim that 4 of 7 releases sat
+within 5 frames of a cut. That claim was wrong -- those were camera flashes, not cuts. With
+correct cuts every labelled release is mid-segment and the branch never fires.
 """
 from __future__ import annotations
 
@@ -51,15 +51,18 @@ def parse_args():
                     help="Fraction of a run's own peak height whose rising crossing marks "
                          "the release, for --placement halfmax. Insensitive: 0.3-0.6 all "
                          "score 72-80%% within +/-5 frames on the 25 random labelled clips.")
-    ap.add_argument("--placement", type=str, default="halfmax",
-                    choices=["halfmax", "middle", "edge"],
+    ap.add_argument("--placement", type=str, default="middle",
+                    choices=["middle", "halfmax", "edge"],
                     help="Where in a run the release sits. 'middle' is the midpoint of the "
-                         "run, 'edge' is run_start + half_window. Measured on the hand "
-                         "labels: on 25 randomly chosen hand-labelled clips halfmax lands "
-                         "within +/-5 frames on 80%% of them (median error 2 frames) against "
-                         "56%% for middle and 7%% for edge. Scaling the crossing to each run's "
-                         "OWN peak is what makes it robust -- run length varies from 4 to 34 "
-                         "windows, which is what smears the midpoint.")
+                         "run, 'halfmax' the rising crossing of half the run's own peak "
+                         "height plus half a window, 'edge' run_start + half_window. "
+                         "DEFAULT IS 'middle' BY THE OWNER'S CHOICE, not by the numbers: on "
+                         "the 25 randomly chosen hand-labelled clips halfmax lands within "
+                         "+/-5 frames on 80%% of them (median 2 frames) against 56%% for "
+                         "middle and 7%% for edge. Middle was preferred after inspecting "
+                         "outputs/release_placement_compare.mp4, where the two agree on 4 of "
+                         "7 finals2025 shots and middle is 0.9 frames better on the rest. "
+                         "Do not silently flip this back to halfmax -- see CLAUDE.md.")
     ap.add_argument("--max-dips", type=int, default=0,
                     help="Sub-threshold windows tolerated inside a run. 0 by default: "
                          "allowing one adds a false positive (1017) and worsens timing "
@@ -84,10 +87,10 @@ def parse_args():
                     help="Windows that must be consecutively above threshold for a "
                          "mid-segment run. At-cut runs are exempt: they are clipped by the "
                          "segment boundary and are only 1-2 windows wide by construction. "
-                         "6 gives 8/8 with no false positives on the hand labels, but the "
-                         "margin is ONE window (false positive 1034 runs 5, borderline shot "
-                         "1264 runs 6) so it is fitted to this clip; the unambiguous shots "
-                         "run 21-24, so with more labels expect a larger, safer value.")
+                         "This barely matters: on the 50 labelled clips recall is FLAT from "
+                         "5 to 12, so do not spend time tuning it. The value looked "
+                         "load-bearing on finals2025 alone (false positive 1034 runs 5, "
+                         "borderline shot 1264 runs 6) -- that was 8 labels on one clip.")
     ap.add_argument("--tolerance-frames", type=int, default=30, help="Scoring tolerance")
     ap.add_argument("--end", type=int, default=2013)
     ap.add_argument("--batch", type=int, default=16)

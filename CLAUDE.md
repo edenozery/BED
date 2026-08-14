@@ -114,6 +114,25 @@ without checking the phase plan below first.
   - The court model is FIBA (2800x1500cm), matching what KaliCalib was trained on.
     NBA courts are slightly larger, so expect small systematic offsets on NBA
     footage.
+- **Phase 6 (in progress, on branch `shot-outcome-and-timing`):** event detection on
+  *continuous* footage rather than pre-cut clips — made/missed, shot timing, and shot
+  release. This is where all the recent work went and where the open problems are. Each
+  has its own detailed section below; the short version:
+  - **Made/missed: done.** Rim-centered SlowFast, test AUC 0.9350 +/- 0.0086 (5 seeds).
+  - **Release detection + timing: done and measured against human labels.** The model
+    finds 25/25 random releases; timing accuracy depends entirely on the placement rule.
+  - **The blocker for an end-to-end game pipeline is shot detection on continuous
+    footage**, which currently flags ~93% of frames. Made/missed is accurate but can only
+    be run on a clip whose shot moment is already known. Fix detection, not accuracy.
+
+**Where to pick up.** In rough order of value:
+1. **Continuous-footage shot detection** (above) — unblocks everything downstream.
+2. **Ball-tracking false positives**: every gap-filler invents a ball in all 23
+   genuinely-absent frames (FP rate 1.000). Nothing tested touches this.
+3. **A second labelled clip** for ball tracking — SAMURAI's margin rests on one 19-frame
+   gap on one clip.
+4. **Release-timing labels on non-training clips** — 8 of the 25 random clips were in the
+   release model's training set.
 
 The full original migration-mapping table (which specific old file becomes which
 new file, and every "delete outright" vs. "archive" decision) is not checked into
@@ -625,29 +644,31 @@ occlusion** -- scattered peaks, lower concentration. If attribution is ever revi
 occlusion. Always run the sanity check first: saliency can look convincing while being
 independent of the learned weights.
 
-## Shot release detection: 8/8 at 0.05 s, against hand labels
+## Shot release detection: the shipped method
 
 `scripts/release_detect.py` + `outputs/release_detect.mp4`. **The first result in this
 project measured against human ground truth** rather than against another unvalidated
 method: releases hand-labelled at frames 70, 458, 806, 1123, 1454, 1691, 1868 on
 `videos/finals2025.mp4`, plus 1264 confirmed as a borderline shot and 1034 confirmed as
-not a shot.
+not a shot. It was later re-measured on 50 clips -- **read the next section before
+trusting any number here**, since this video is where the rule was fitted.
 
-    recall           7/7        false positives 0
-    timing error     3.0 frames = 0.10 s mean, 9 frames max
+    recall           7/7        false positives 1 (frame 1284)
+    timing error     2.4 frames = 0.08 s mean, 6 frames max
     (the borderline 8th shot, frame 1264, is not detected)
 
 Method, in order:
 
 1. **Split at scene cuts; every window must lie entirely inside one segment.** A window
    straddling a cut shows two unrelated scenes and the model's output on it is meaningless.
+   Use `bed.common.scene_cuts` (histogram + SSIM), never a histogram alone.
 2. Slide the release model (`outputs/release_model`, 1.5 s ball-centred clips trained with
-   the release at the window centre).
-3. Take the **leading edge** of each run of **>=3 strictly consecutive** windows above 0.55.
-4. `release = edge + half_window`, or the **cut frame** when the run starts at the
-   segment's first valid window.
-No rim anywhere: detection and timing come from the release model plus the cut structure.
-The only remaining dependency is the ball track, which the model needs for its crops.
+   the release at the window centre) at 0.1 s stride.
+3. Take each run of **>= 5 strictly consecutive** windows above **0.5**.
+4. Stamp the release at the **midpoint of the run** (`--placement middle`).
+
+No rim, no kinematics: detection and timing both come from the curve. The only remaining
+dependency is the ball track, which the model needs for its crops.
 
 **A claim made here earlier was wrong and is retracted.** I reported that "4 of 7 releases
 fall within 5 frames of a scene cut" and built an at-cut special case on it. Those were not
@@ -657,22 +678,25 @@ them is near a release. The correlation was real -- photographers fire when a pl
 -- but the explanation was not. With correct cuts every labelled release is mid-segment and
 the at-cut branch never fires at all.
 
-**What actually drives the timing** is that the model fires as soon as its window *ends* at
-the release, so a response run begins half a window early: measured first-above-threshold
-offsets were -21, -20, -26 frames against a half-window of 22. That single rule now carries
-the whole result.
+**The model fires as soon as its window *ends* at the release**, so a response run begins
+half a window early: measured first-above-threshold offsets were -21, -20, -26 frames
+against a half-window of 22. Every placement estimator anchored to the *rising* side of a
+run must add that offset; the shipped `middle` does not, because a midpoint is anchored to
+both ends and the two offsets cancel.
 
 **Bridging sub-threshold gaps was the bug that produced every false positive.** Allowing
 up to 3 low windows inside a run chained isolated spikes into apparently-sustained
 responses (875, 942, 1753). Requiring strictly consecutive windows removed all three
 without costing recall.
 
-**Smoothing the curve makes it worse**: mean-smoothing k=3 drops recall 7/7 -> 5/7, k=5 ->
-4/7. It flattens the at-cut responses, which are only 1-2 windows wide because the segment
-boundary clips them -- the shortest signals are the first to be destroyed.
+**Smoothing the curve makes it worse** and is off by default (`--smooth-k 0`): it helps the
+`edge` placement (2.7 -> 2.1 frames) but hurts `middle` (2.4 -> 3.3), since a midpoint
+already averages the whole run and smoothing only blurs its endpoints.
 
-**One false positive survives: frame 1034, a drive that never becomes a shot.** P=0.94 and
-sustained past `consecutive>=5`, so no threshold or run-length test touches it. A rim gate
+**A false positive of this kind survives: a drive that never becomes a shot.** On
+finals2025 with the shipped settings it lands at frame 1284; the same failure at
+`--placement halfmax` lands at 1306, and the originally-studied case was 1034. P ~ 0.9 and
+sustained past `consecutive >= 5`, so no threshold or run-length test touches it. A rim gate
 would remove it -- every true release puts the ball within 50 px of the rim while 1034
 stays 259 px away -- but a rim dependency is deliberately out of scope here, and no
 ball-only substitute works: its post-release rise is 134 px, sitting *between* true
@@ -681,12 +705,11 @@ genuinely looks like a shot in the ball's motion, which is presumably why the mo
 The principled fix is training data: `no_shot` currently contains random windows of play
 and no drives-that-stay-drives, so the model was never taught the distinction.
 
-**Trust boundary.** Structural and expected to hold: the half-window offset, the at-cut
-rule, the 150 px rim threshold (taken from `localize.py`, not fitted here). Fitted to 8
-labels on one video and expected to move: the 0.55 threshold, `consecutive>=3`, the 2.0 s
-separation. **4 of 7 labelled releases were at cuts, so the at-cut branch carries a lot of
-weight on thin evidence** -- footage with mid-segment releases is what would test the
-leading-edge rule properly.
+**Trust boundary.** Structural and expected to hold: cut-aware windowing, strictly
+consecutive runs, the half-window offset, the 150 px rim threshold (taken from
+`localize.py`, not fitted here). Fitted and known to move: the 0.5 threshold and the 2.0 s
+separation. `min_consecutive` was re-measured on 50 clips and does not matter at all
+(recall flat from 5 to 12) -- it only looked load-bearing on this one video.
 
 ## Release timing measured on 50 hand-labelled clips (the finals2025 result was overfit)
 
@@ -695,39 +718,62 @@ leading-edge rule properly.
 because the detector was uncertain on them, and scored separately. Tolerance +/-5 frames
 (0.083 s), the labeller's stated precision. **Tracked in git.**
 
-| stratum | n | within +/-5 | within +/-10 | median error |
-|---|---|---|---|---|
-| **random** (unbiased) | 25 | **80%** | 84% | **2 frames (0.03 s)** |
-| targeted (hard cases) | 17 | 24% | 35% | 20 frames |
+Detection and timing are separate questions and only the second one is hard.
 
-**The 8/8 at 2.4 frames previously recorded on finals2025 was overfit to 8 labels on one
-clip.** Real performance on unseen random clips is 80% within +/-5. Both parameters tuned
-there also failed to transfer: `middle` placement scores 56% here against 80% for the rule
-below, and `min_consecutive` turns out not to matter (recall is flat from 5 to 12).
+**Detection is not the bottleneck; placement is.** The model fires at P >= 0.7 near
+**25 of 25** random releases -- it never misses one. Every apparent timing miss is the
+placement rule putting the timestamp outside tolerance, not the model failing to see the
+shot.
 
-**Detection is not the bottleneck; placement was.** The model fires at P >= 0.7 near
-**25 of 25** random releases -- it never misses one. Every apparent miss was the placement
-rule putting the timestamp outside the tolerance.
+All five placement estimators read the *same* run of consecutive above-threshold windows;
+they differ only in where inside it the release is stamped. Reproduce with
+`python3 scripts/optimize_release_rule.py` (curves are cached in `outputs/label_curves.json`,
+so the sweep is seconds; pass `--refresh` to recompute them):
 
-**What fixed it: `halfmax`.** Take the rising crossing of *half a run's own peak height*,
-then add half a window. Scaling to each run's own height is the point -- run length varies
-from 4 to 34 windows, and that variation is what smears a midpoint. Measured offsets of
-the true release relative to run features: start -40.5, peak -3.5, mid +1.5, end +40.0
-frames, all with sd 23-35. Mid and centroid are unbiased but far too noisy for a +/-5
-tolerance.
+| placement | what it is | random recall @ +/-5 | mean err on hits |
+|---|---|---|---|
+| halfmax | rising crossing of half the run's OWN peak height, + half a window | **0.76** | 2.3 |
+| edge | first above-threshold window, + half a window | 0.64 | 2.1 |
+| **middle** (**shipped**) | midpoint of the run | **0.52** | 2.8 |
+| centroid | probability-weighted centre of mass | 0.48 | 2.9 |
+| start | first above-threshold window, no offset | 0.04 | 4.0 |
+| peak | the highest window | 0.00 | - |
 
-**The +half-window offset is geometry, not tuning.** Sweeping it peaks sharply at exactly
-half the window (80% within +/-5) and collapses on either side -- 24% at +5 frames further,
-12% at +10. The model begins responding when its window END reaches the release, so the
-rise precedes the event by half a window. The half-max fraction, by contrast, is
-insensitive: anything from 0.3 to 0.6 scores 72-80%.
+(thr 0.5, min_consecutive 5; targeted stratum scores 0.06-0.22 for every one of them.)
+
+**`middle` ships, by the owner's explicit choice, and it is NOT the best by the numbers.**
+Halfmax is 24 points better on the unbiased stratum. The decision was made after inspecting
+`outputs/release_placement_compare.mp4` (built by `scripts/render_placement_compare.py`,
+which draws both marker sets on one curve), which renders both on finals2025: there the two
+agree on 4 of 7 shots and middle is 0.9 frames better (2.4 vs 3.3). **That video is the
+weaker evidence** -- 7 shots, and middle was originally tuned on those same 7 -- but the
+owner judged middle good enough and asked for it. Do not flip the default back without
+asking; do use halfmax if you need the best timing you can get.
+
+**Why the ordering comes out this way.** Measured offsets of the true release from each run
+feature (frames @60 fps): start -40.5 (sd 32.5), peak -3.5 (sd 35.3), mid +1.5 (sd 23.0),
+end +40.0 (sd 23.9), centroid -0.5 (sd 23.2). Mid and centroid are essentially *unbiased*
+but carry sd ~23, far too noisy for a +/-5 tolerance -- which is why their mean error on
+the shots they do hit (2.8) looks fine while their recall does not. Run length varies from
+4 to 34 windows and that variation is what smears anything anchored to both ends. Halfmax
+scales its level to each run's own height, so it depends on the rising side only.
+
+**The +half-window offset is geometry, not tuning.** The model begins responding when its
+window END reaches the release, so the rise precedes the event by half a window. Adding it
+takes `start` from 0.04 to 0.64 -- the single largest effect in the table. The half-max
+fraction, by contrast, is insensitive: 0.3 to 0.6 all score similarly.
+
+**The 8/8 at 2.4 frames recorded earlier on finals2025 was overfit to 8 labels on one clip.**
+`min_consecutive` also turns out not to matter (recall flat from 5 to 12), despite looking
+load-bearing there.
 
 **The hard cases are genuinely hard.** All 5 no-release clips fell in the targeted stratum,
-and the targeted clips (releases just after a cut, or occluded by another player) score 24%
-against 80%. Worth remembering before quoting a single headline number.
+and targeted clips (releases just after a cut, or occluded by another player) score 0.06-0.22
+against 0.52-0.76. Never quote a single headline number across both strata.
 
-Caveat: 8 of the 25 random clips were in the release model's training set, so 80% is
-mildly optimistic.
+Caveats: 8 of the 25 random clips were in the release model's training set, so these are
+mildly optimistic; and false-positive counts in that table are high (5-14) because every
+extra detection anywhere in a clip counts, including on the 5 clips with no release at all.
 
 ## Conventions established so far
 
@@ -791,6 +837,16 @@ against `bed_pipeline/43_cropped_annotated.mp4` during porting).
 
 ## Mistakes made so far (don't repeat)
 
+- **A number that only exists in a chat transcript is not a result.** The release
+  placement comparison (halfmax vs middle vs edge) was originally run as ad-hoc inline
+  Python and only its *conclusion* was written into CLAUDE.md and the commit message,
+  while the committed `scripts/optimize_release_rule.py` still swept a narrower grid.
+  Re-running the script months later gave a different answer and a different "BEST" line
+  than the docs claimed. Two of the reported figures were also wrong: `edge` was recorded
+  at 7% when the committed definition scores 0.64 — the 7% was actually the *raw run
+  start* with no half-window offset, a different estimator that is now called `start`.
+  Fix: any number that lands in CLAUDE.md must be reproducible by running a committed
+  script, and the script's sweep must cover every option the docs compare.
 - When batch-moving files with `mv` into a shared destination directory, **check
   for filename collisions across sources first**. During the Phase 0 archive move,
   two different files named `pipeline_slowfast.py` (from `bed_pipeline/` and
