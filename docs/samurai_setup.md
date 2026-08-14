@@ -4,7 +4,7 @@
 segmentation masks, via two backends. Both were verified working on this machine
 (Apple Silicon, MPS, Python 3.9) during the Phase 3 port.
 
-> **This supersedes `bed_pipeline/INSTALL_SAMURAI.md`**, which assumed SAM2/SAMURAI
+> **This supersedes the prototype's INSTALL_SAMURAI.md**, which assumed SAM2/SAMURAI
 > would not run reliably outside CUDA. It does run on MPS — measured below. That
 > legacy file is left untouched as part of the original prototype; trust this one.
 

@@ -2,157 +2,90 @@
 
 Guidance for working in this repo. Read this before making changes.
 
-## Context: why this repo looks the way it does
+## What this project is
 
-BED (Basketball Event Detector) was prototyped for several months with no cleanup:
-ball detection, tracking, shot classification, player/possession tracking, and
-court calibration all ended up with multiple competing, copy-pasted implementations
-across `bed_pipeline/`, `bed_pose_pipeline/`, `basketball_tracking_linux/`,
-`training_scripts/`, `top_view_pipeline/`, `kalicalib_tools/`, and `cut_detector/`,
-plus ~30 dead/crashed YOLO11 training runs and no installable package structure.
+BED (Basketball Event Detector) finds shots in basketball video and says whether they went
+in. One command does the whole thing:
 
-We are rebuilding it as an installable package (`src/bed/`) one subsystem at a
-time, in order of maturity, porting the best/winning implementation of each
-subsystem and archiving (not silently deleting) the rest. The **original prototype
-directories are left in place and untouched** until a later phase explicitly ports
-from them — don't delete or "clean up" `bed_pipeline/`, `training_scripts/`, etc.
-without checking the phase plan below first.
+    PYTORCH_ENABLE_MPS_FALLBACK=1 python3 -m bed.cli.__main__ analyze \
+        --video videos/finals2025.mp4 --output outputs/analysis.json
 
-## Current status (phases)
+ball detection -> ball tracking -> rim detection -> scene cuts -> shot release + timing ->
+made/missed + timing. See "The pipeline: `bed analyze`" below.
 
-- **Phase 0 (done):** `.gitignore` rewritten to be pattern-based; ~30 dead/crashed
-  YOLO11 training run directories deleted (verified via `results.csv` first — none
-  ever beat the working YOLOv8n detectors); broken scripts deleted (dead
-  `ball_tracking` import); ~30 historical "copy"/superseded files moved to
-  `archive/` (see `archive/CLAUDE.md`).
-- **Phase 1 (done):** `src/bed/common/`, `src/bed/detection/`, `src/bed/tracking/`.
-  Ball detection (tiled YOLO) and three interchangeable tracking strategies, all
-  verified against real sample footage. `bed detect` / `bed track` CLI commands.
-- **Phase 2 (done):** `src/bed/shot_classification/`. Common `ShotClassifier`
-  interface; the ResNet-LSTM backend (the one actually deployed in the original
-  prototype) ported and verified end-to-end against real footage via
-  `bed classify-shots`. The other four architectures the prototype tried
-  (ViT-temporal, SlowFast, TimeSformer, trajectory-LSTM) are stubbed
-  (`NotImplementedError`) but not implemented — that's Phase 4.
-- **Phase 3 (components done, NOT integrated):** `src/bed/possession/`. All three
-  sub-phases below are ported and verified in isolation, but **no possession strategy is
-  wired into `bed analyze`** — the pipeline caches player boxes and never uses them.
-  **This is the next subsystem to work on; see "Possession: the next subsystem" below
-  before starting, especially the note that its original blocker has since disappeared.**
-  - **3a (done):** `bbox_state_machine` ported from `bed_pipeline/pipeline_players.py`
-    (where it was duplicated inline across two `main()` branches), plus
-    `bed.tracking.interpolation` — verifying against real footage showed the state
-    machine needs N *consecutive* contained frames but the detector resolves the
-    ball in only ~20% of frames, so POSSESSOR was unreachable without gap-filling.
-  - **3b (done):** `sam_refinement` with both backends, `samurai_backend`, `spans`.
-    **SAM2/SAMURAI is verified working on MPS** (0.39 s/frame) — this contradicts
-    `bed_pipeline/INSTALL_SAMURAI.md`; see `docs/samurai_setup.md` for the real
-    setup, measurements, and the two quirks (sys.path import to bypass SAM2's
-    `python_requires>=3.10`; unbuilt optional C++ extension).
-  - **3c (done):** `pose_based` + `detection/pose.py`. Refactored, not straight-ported:
-    the NONE/CANDIDATE/POSSESSOR skeleton now lives once in
-    `possession/state_machine.py` and both strategies supply only their predicates,
-    removing the duplication the prototype had **four** times over (twice per file
-    in `pipeline_players.py` and `bed_pose_pipeline/pipeline_players.py`). Two
-    deliberate deviations, documented in the module docstring: SAMURAI is no longer
-    driven from inside the state machine (mask work is the separate span-refinement
-    pass), and gaining vs. keeping possession keep the original's asymmetric
-    predicates (wrist proximity to promote, center distance to retain).
-    Verified end to end on real footage. Note the pose trigger is *stricter* than
-    bbox containment, so on sparse footage it can report no possession where the
-    bbox strategy does — check the resolved-ball count first, not the pose model.
-- **Phase 4 (in progress):** `src/bed/training/` + `src/bed/data_prep/`.
-  - **Done:** `training/common.py` (one shared loop replacing the per-script copies;
-    plain PyTorch, no Lightning), and all four remaining backends ported —
-    `trajectory_lstm`, `vit_temporal` (+ its legacy MIL variant so old checkpoints
-    load), `slowfast`, `timesformer`. Trainers: `train_trajectory_lstm.py` and
-    `train_video_clip.py` (SlowFast and TimeSformer share one, since they take
-    identical input). Data prep: `hoop_features.py`, `build_hoop_features.py`,
-    `rim_centric.py`. `bed train` / `bed build-dataset` CLI.
-  - **Verified:** the rim-centric loader reproduces the prototype's exact
-    1136/284 train/val split on the real 1420-clip dataset; a real training epoch
-    runs end to end on real clips; a trained checkpoint round-trips into the
-    inference backend with zero key mismatches.
-  - **Not done, deliberately:** no backend has been trained to convergence. Every
-    accuracy in `configs/models_registry.yaml` is still the prototype's, not
-    reproduced here.
-  - **A leakage hypothesis was raised here and later refuted — read the retraining
-    section below before repeating it.** The claim was that the prototype's
-    shot/no-shot numbers were inflated because splits were ungrouped and 82% of
-    adjacent clip IDs are within 5 of each other. A controlled ablation found no
-    measurable split effect. Don't re-derive the claim from the ID statistic alone.
-  - The dataset builder itself is verified end to end on a 12-clip trial (raw
-    clips → detection → features → training → checkpoint, via the CLI) at
-    **6.75 s/clip**, so a full 3441-clip rebuild is roughly **6.5 hours**.
-  - Two bugs fixed in the port, both documented in code: the prototype's
-    `GroupShuffleSplit(random_state=None)` + unseeded fallback made every run's
-    split different (so its reported accuracies were never comparable), and my own
-    first version of `fit()` initialized `best_val_acc = 0.0`, which silently wrote
-    no checkpoint at all for a run that never beat 0% accuracy.
-  - Gotchas worth knowing: TimeSformer requires 224px input while SlowFast uses
-    112px (its patch grid is baked into the pretrained position embeddings, and
-    112px fails with an opaque reshape error) — encoded in `ARCH_INPUT_SIZE`.
-    `infer_group_id` is a no-op on the rim-centric dataset (every clip infers its
-    own group), so the "group-aware" split degenerates to a random one there;
-    that's also what the prototype did, hence the matching split sizes.
-- **Phase 5 (done):** `src/bed/calibration/`. Court-to-image homography via the
-  KaliCalib keypoint network, with its own `bed calibrate` CLI. Still deliberately
-  disconnected from the video pipeline — a homography is an artifact other stages
-  *may* consume, not a stage they depend on.
-  - **The prototype's version never worked.** `top_view_pipeline/top_view_pipeline.py`
-    reimplemented the KaliCalib network from scratch and could not load the
-    checkpoints it shipped with (its own loader raises "Checkpoint/model mismatch
-    looks large" — the weights have `deconv1..4` and a deeper `layer3`). Now
-    archived. The port imports the real definition from `third_party/KaliCalib`,
-    which loads the same checkpoint with **zero** missing/unexpected keys.
-  - Two traps worth remembering: the network **softmaxes internally**, so applying
-    another one flattens every peak to near-uniform and makes it look like the model
-    detects nothing; and a hardcoded `x[:, :, :-1]` slice in its skip connections
-    constrains input size — 960x540 works, 480x270 (the nominal config size),
-    480x288 and 640x352 all fail with a size mismatch.
-  - Verified on real broadcast footage: 42 keypoints above 0.5 confidence forming a
-    coherent perspective grid, and a fitted homography whose projected far sideline
-    tracks the real court boundary closely. Inlier ratios are modest by design
-    (26% @ 10px, 40% @ 20px, 71% @ 40px) because heatmaps are quarter-resolution,
-    so ±8px of quantization is inherent at 1080p — hence the 20px default threshold.
-  - The court model is FIBA (2800x1500cm), matching what KaliCalib was trained on.
-    NBA courts are slightly larger, so expect small systematic offsets on NBA
-    footage.
-- **Phase 6 (in progress, on branch `shot-outcome-and-timing`):** event detection on
-  *continuous* footage rather than pre-cut clips — made/missed, shot timing, and shot
-  release. This is where all the recent work went and where the open problems are. Each
-  has its own detailed section below; the short version:
-  - **Made/missed: done.** Rim-centered SlowFast, test AUC 0.9350 +/- 0.0086 (5 seeds).
-  - **Release detection + timing: done and measured against human labels.** The model
-    finds 25/25 random releases; timing accuracy depends entirely on the placement rule.
-  - **End to end works** on real footage: `scripts/shot_outcomes.py` runs release
-    detection then made/missed over a whole video. The old blocker (the 5 s shot
-    classifier flagged ~93% of frames on continuous footage) is bypassed -- the 1.5 s
-    release model, not the shot classifier, is what detects shots now.
-  - **What is missing is validation, not capability**: there are no made/missed labels on
-    continuous footage, so the outcome calls are unscored outside the pre-cut clip set.
+Everything is an installable package under `src/bed/` (~10,400 lines):
 
-**Where to pick up.** The owner's chosen next focus is **possession — detecting and
-tracking the player who has the ball**; read "Possession: the next subsystem" below. After
-that, in rough order of value:
-1. **Label the shot calls on real footage** — `outputs/analysis_game7_full.json` has 33
-   shots and `outputs/game7_shots.mp4` renders them. Nothing about continuous-footage
-   detection or made/missed is validated, and the 64% field-goal rate against a realistic
-   ~46-50% says something is wrong in one of two directions that labels would separate.
-2. **Ball-tracking false positives**: every gap-filler invents a ball in all 23
-   genuinely-absent frames (FP rate 1.000). Nothing tested touches this, and it matters
-   much more for possession than it did for shots.
-3. **A second labelled clip** for ball tracking — SAMURAI's margin rests on one 19-frame
-   gap on one clip.
-4. **Release-timing labels on non-training clips** — 8 of the 25 random clips were in the
-   release model's training set.
+| subpackage | what it does |
+|---|---|
+| `common/` | detections, video IO, scene cuts, model registry, device resolution |
+| `detection/` | ball, player, rim, pose detectors (YOLO) |
+| `tracking/` | ball trajectory: 3 strategies + gap filling |
+| `pipeline/` | **the orchestrator**: cached stages, events, rendering |
+| `shot_classification/` | shot/no-shot, release timing, made/missed, attribution |
+| `possession/` | who has the ball (built, not yet wired in — see below) |
+| `calibration/` | court homography via KaliCalib |
+| `data_prep/` + `training/` | dataset builders and trainers |
+| `evaluation/` | metrics (ROC-AUC, paired deltas, bootstrap CI) |
 
-The full original migration-mapping table (which specific old file becomes which
-new file, and every "delete outright" vs. "archive" decision) is not checked into
-this repo — it lived in a Claude Code plan during the session that did Phases 0-2.
-If you need it, check the transcript/plan history for that session, or re-derive it
-from `archive/`'s contents and this file's phase notes, which cover the important
-decisions.
+`scripts/` holds evaluation harnesses and dataset builders; they import from `src/bed/`,
+never the reverse. `configs/models_registry.yaml` is the single source of truth for which
+checkpoint is "the" one for each subsystem.
+
+## Where things stand
+
+**Working and measured end to end.** Every number below is in this file with its method:
+
+| subsystem | status | headline |
+|---|---|---|
+| ball detection | production | F1 0.906 on 478 held-out images |
+| ball tracking | production | 0.951 accuracy on 330 hand-labelled frames |
+| rim detection | production | found in ~94% of probed frames |
+| scene cuts | production | 4/4 true cuts on finals2025, one extra |
+| shot release detect | production | fires near 25/25 random hand-labelled releases |
+| shot release timing | production | 80% within +/-5 frames (see the caveat below) |
+| made/missed | production | test ROC-AUC 0.9350 +/- 0.0086 (5 seeds) |
+| court calibration | production | deliberately not wired into the pipeline |
+| **possession** | **built, NOT wired in** | **the next thing to work on** |
+
+**The honest caveats, all expanded below:**
+
+- **Nothing is validated on continuous footage.** Every accuracy above was measured on
+  pre-cut clips or hand-labelled frames. A full-game run produced a 64% field-goal rate
+  against a realistic ~46-50%, which says something is wrong in a direction labels would
+  settle. `outputs/analysis_game7_full.json` + `outputs/game7_shots.mp4` are waiting.
+- **Ball gap-filling invents a ball in 100% of genuinely-absent frames.** Harmless for
+  shot classification, probably not for possession.
+- **Release timing ships the placement rule the owner chose (`middle`, 0.52 within
+  +/-5), not the best one (`halfmax`, 0.76).** Don't flip the default without asking.
+
+## Next up: possession
+
+See "Possession: the next subsystem (start here)". Short version: the components are
+ported and verified in isolation, nothing is wired into `bed analyze`, there is no
+possession ground truth anywhere, and the blocker recorded when it was built (ball
+resolved in only ~20% of frames) no longer holds — it is now ~90%.
+
+## Relationship to the original prototype
+
+This package was extracted from a several-month prototype that had multiple competing
+copy-pasted implementations of every subsystem, ~30 dead training runs, and no package
+structure. **That prototype is a separate repository and is not needed here.** Where a
+docstring says "ported from `bed_pipeline/pipeline_players.py`" it is recording
+provenance, not a live path — those files are in the prototype repo, kept for reference.
+
+Ported code preserves the original's exact numerical behaviour by default, because
+trained checkpoints depend on exact crop/preprocessing distributions. Bugs found while
+porting were fixed, verified not to change output for the deployed checkpoint, and called
+out in the commit message and a code comment.
+
+## Layout note: symlinks
+
+`datasets/`, `videos/`, `outputs/`, and everything under `data/processed/` except
+`splits/` are **symlinks into the prototype repo**, so ~140 GB of clips, caches and
+renders is shared rather than duplicated. `data/ground_truth/` and
+`data/processed/splits/` are real files and tracked in git — they are hand-labelled and
+irreplaceable. If the prototype repo ever moves, re-point the symlinks; nothing else
+depends on its location.
 
 ## Environment
 
@@ -162,12 +95,17 @@ decisions.
 - Install the package: `pip3 install --user -e .`
 - The `bed` console script lands in `~/Library/Python/3.9/bin`, not on `PATH` by
   default. Either add it, or invoke via `python3 -m bed.cli.__main__ ...`.
-- Torch resolves to MPS on this machine (Apple Silicon), not CUDA. Code that
-  assumes CUDA-only behavior (a lot of the original prototype does) needs an MPS
-  fallback — see `bed.common.config.resolve_device`.
-- `numpy` is 2.x in this environment; don't pin `numpy<2` in `pyproject.toml` (an
-  earlier attempt to match old prototype pins caused a dependency conflict with the
-  already-installed torch/ultralytics stack — resolved by dropping the upper bound).
+- Torch resolves to MPS on this machine (Apple Silicon), not CUDA. Anything assuming
+  CUDA-only behaviour needs an MPS fallback — see `bed.common.config.resolve_device`.
+  SlowFast additionally needs `PYTORCH_ENABLE_MPS_FALLBACK=1`, because
+  `aten::max_pool3d_with_indices` has no MPS kernel and must run on CPU.
+- `numpy` is 2.x here; don't pin `numpy<2` in `pyproject.toml` (an earlier attempt to
+  match the prototype's pins conflicted with the installed torch/ultralytics stack —
+  resolved by dropping the upper bound).
+- `SAMURAI/` and `third_party/KaliCalib` are vendored dependencies, imported directly
+  rather than pip-installed. See `docs/samurai_setup.md` for the SAM2 setup and its two
+  quirks (a sys.path import to bypass SAM2's `python_requires>=3.10`, and an unbuilt
+  optional C++ extension).
 
 ## Retraining the shot classifier: what the data actually said
 
@@ -979,11 +917,11 @@ over a filled track, at least until it is measured.
 
 ### Prototype sources, if you need to check what the original did
 
-Left in place and untouched per the phase rules — **do not delete or "clean up"**:
+**In the prototype repo, not here** (`../BED/` at the time of writing):
 `bed_pipeline/pipeline_players.py`, `bed_pipeline/pipeline_players_samurai.py`,
-`bed_pose_pipeline/pipeline_players.py`, `bed_pose_pipeline/samurai_player_tracker.py`.
-Superseded drafts are in `archive/possession_history/`. The port already extracted the
-state machine from these (it was duplicated **four** times over); go back to them for
+`bed_pose_pipeline/pipeline_players.py`, `bed_pose_pipeline/samurai_player_tracker.py`,
+plus superseded drafts in `archive/possession_history/`. The port already extracted the
+state machine from these (it was duplicated **four** times over); consult them for
 behaviour the port may have dropped, not to re-port them.
 
 ### Suggested order
@@ -1052,10 +990,10 @@ the pattern: construct detections by hand, assert specific rejection/interpolati
 behavior). `tests/unit/test_registry.py` is the one exception that touches real
 files on disk (checks that registry-referenced weight paths exist) — keep that
 kind of check minimal and fast, not a full model-loading integration test, unless
-you're specifically verifying a newly-ported backend end-to-end (which is worth
-doing manually against real sample footage before committing, even if it doesn't
-become a permanent automated test — see how Phase 1/2 backends were verified
-against `bed_pipeline/43_cropped_annotated.mp4` during porting).
+you're specifically verifying a backend end-to-end. Do that manually against real
+footage before committing, even if it doesn't become a permanent automated test:
+`videos/finals2025.mp4` is the standard clip, and `bed analyze` on it should return 7
+releases and 6 made / 1 missed.
 
 ## Mistakes made so far (don't repeat)
 
@@ -1071,11 +1009,11 @@ against `bed_pipeline/43_cropped_annotated.mp4` during porting).
   script, and the script's sweep must cover every option the docs compare.
 - When batch-moving files with `mv` into a shared destination directory, **check
   for filename collisions across sources first**. During the Phase 0 archive move,
-  two different files named `pipeline_slowfast.py` (from `bed_pipeline/` and
-  `bed_pose_pipeline/`) were moved into the same `archive/pipeline_slowfast_monolith/`
-  directory in separate `mv` commands — the second silently overwrote the first,
-  and the `bed_pipeline/` version was unrecoverable (never tracked in git, no local
-  Time Machine snapshots). Low-cost fix: `ls` the destination for name collisions
+  two different files named `pipeline_slowfast.py` (from two different prototype
+  directories) were moved into one archive directory in separate `mv` commands — the
+  second silently overwrote the first, and that version was unrecoverable (never
+  tracked in git, no local Time Machine snapshots). Low-cost fix: `ls` the
+  destination for name collisions
   before moving, or move to distinctly-named destinations and rename after.
 - Before deleting anything that looks like a "dead" training run or duplicate file,
   verify it first (check `results.csv`/`diff -q` against the file you think it

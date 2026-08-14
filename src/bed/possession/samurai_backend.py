@@ -6,7 +6,7 @@ predictor()` so the checkpoint isn't reloaded once per possession segment).
 
 **Verified working on Apple Silicon / MPS** during the Phase 3 port, at roughly
 0.39 s/frame with the `tiny` checkpoint on 1280x720 footage. This contradicts
-`bed_pipeline/INSTALL_SAMURAI.md`, which assumed SAM2 wouldn't run reliably outside
+the prototype's INSTALL_SAMURAI.md, which assumed SAM2 wouldn't run reliably outside
 CUDA. Two caveats found while verifying:
 
 - SAM2's `setup.py` declares `python_requires>=3.10`, but the package imports and
@@ -58,7 +58,7 @@ def _ensure_importable() -> None:
     if not root.exists():
         raise ImportError(
             f"Vendored SAMURAI checkout not found at {root}. "
-            "See bed_pipeline/INSTALL_SAMURAI.md for how to obtain it."
+            "See docs/samurai_setup.md for how to obtain it."
         )
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
