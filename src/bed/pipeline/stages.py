@@ -1,0 +1,187 @@
+"""Cached per-video stages: frames, ball detection, ball track, rim track, scene cuts.
+
+Every event script in this repo re-derived the same four things from a video and cached
+them under a directory whose name encoded the video and frame range. That convention was
+duplicated across `scripts/locate_shots.py`, `release_detect.py`, `shot_outcomes.py`,
+`masked_scan_video.py` and others, and two of them hardcoded a specific finals2025 cache
+path -- so they could not run on any other video at all. This module is that convention,
+written once.
+
+Caching is by content-free key (`video stem`, frame range, detector confidence), not by
+mtime: the artefacts are expensive (ball detection over 2000 frames is minutes) and are
+routinely reused across many analysis runs. Pass `refresh=True` to recompute.
+
+Stages are plain functions returning data. Nothing here knows about shots -- that lives in
+`bed.pipeline.events`.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
+
+DEFAULT_CACHE_ROOT = Path("outputs/cache")
+#: The hoop moves only as the camera pans, so probing every Nth frame and looking up the
+#: nearest probe is equivalent to per-frame detection and ~5x cheaper.
+DEFAULT_RIM_STRIDE = 5
+DEFAULT_CONF = 0.1
+
+
+def cache_key(video: Path, start: int, end: Optional[int], conf: float) -> str:
+    """Directory name for one (video, range, confidence) combination.
+
+    Matches the convention `scripts/locate_shots.py` established, so caches built by the
+    old scripts are picked up by the new pipeline rather than silently recomputed.
+    """
+    return f"{Path(video).stem}_{start}-{end}_c{conf}"
+
+
+@dataclass
+class VideoContext:
+    """A video plus everything the event stages need from it, resolved lazily."""
+
+    video: Path
+    cache: Path
+    fps: float
+    frames: List[np.ndarray]
+    start: int = 0
+
+    def __len__(self) -> int:
+        return len(self.frames)
+
+
+def load_frames(video: Path, start: int = 0, end: Optional[int] = None,
+                cache_root: Path = DEFAULT_CACHE_ROOT, conf: float = DEFAULT_CONF) -> VideoContext:
+    """Decode `[start, end)` into memory and prepare the cache directory.
+
+    Frames are held in RAM because every downstream stage crops from them repeatedly and
+    re-decoding per stage dominated runtime. At 1280x720 that is ~2.6 MB/frame, so a
+    2000-frame clip costs ~5 GB -- fine for the highlight-length footage this is used on,
+    and the reason `end` exists.
+    """
+    from bed.common.video_io import VideoReader
+
+    frames: List[np.ndarray] = []
+    with VideoReader(video) as reader:
+        fps = reader.fps
+        for index, frame in enumerate(reader.frames()):
+            if end is not None and index >= end:
+                break
+            if index >= start:
+                frames.append(frame)
+    cache = Path(cache_root) / cache_key(video, start, end, conf)
+    cache.mkdir(parents=True, exist_ok=True)
+    return VideoContext(video=Path(video), cache=cache, fps=fps, frames=frames, start=start)
+
+
+def ball_detections(ctx: VideoContext, conf: float = DEFAULT_CONF, refresh: bool = False):
+    """Every candidate ball box per frame (not yet resolved to one per frame)."""
+    from bed.common.detections import read_jsonl, write_jsonl
+    from bed.detection.ball import BallDetector
+
+    path = ctx.cache / "ball_raw.jsonl"
+    if path.exists() and not refresh:
+        return read_jsonl(path)
+
+    detector = BallDetector(conf_threshold=conf)
+    raw = []
+    for i, frame in enumerate(ctx.frames):
+        raw.extend(detector.detect(frame, frame_idx=i))
+    write_jsonl(raw, path)
+    return raw
+
+
+def ball_track(ctx: VideoContext, conf: float = DEFAULT_CONF, strategy: str = "raw",
+               fill: str = "samurai", max_gap: int = 25, refresh: bool = False):
+    """One ball position per frame, or None where the ball is genuinely unresolved.
+
+    Defaults are the measured best (0.951 accuracy on hand-labelled frames): no
+    frame-to-frame association, SAMURAI to bridge gaps. See CLAUDE.md "Ball tracking".
+    """
+    from bed.common.detections import read_jsonl, write_jsonl
+    from bed.tracking.pipeline import resolve_ball_track
+
+    path = ctx.cache / "ball_track.jsonl"
+    if path.exists() and not refresh:
+        return read_jsonl(path)
+
+    raw = ball_detections(ctx, conf=conf, refresh=refresh)
+    max_frame = max((d.frame for d in raw), default=0)
+    by_frame: List[List] = [[] for _ in range(max(max_frame + 1, len(ctx.frames)))]
+    for d in raw:
+        by_frame[d.frame].append(d)
+    resolved = resolve_ball_track(by_frame, video_path=str(ctx.video), strategy=strategy,
+                                  fill=fill, max_gap=max_gap)
+    track = [d for d in resolved if d is not None]
+    write_jsonl(track, path)
+    return track
+
+
+def ball_by_frame(ctx: VideoContext, **kwargs) -> List[Optional[object]]:
+    """`ball_track` as a dense list indexed by frame, which is what croppers want."""
+    dense: List[Optional[object]] = [None] * len(ctx.frames)
+    for det in ball_track(ctx, **kwargs):
+        if 0 <= det.frame < len(dense):
+            dense[det.frame] = det
+    return dense
+
+
+def rim_positions(ctx: VideoContext, stride: int = DEFAULT_RIM_STRIDE,
+                  refresh: bool = False) -> Dict[int, Sequence[float]]:
+    """Rim centre at every `stride`-th frame.
+
+    Deliberately NOT collapsed to one position for the whole video the way
+    `build_hoop_features._pick_hoop` does -- that assumes a static camera, while broadcast
+    footage pans between two baskets (median 176 px per clip, p90 491).
+    """
+    path = ctx.cache / f"rim_s{stride}.json"
+    if path.exists() and not refresh:
+        return {int(k): v for k, v in json.loads(path.read_text()).items()}
+
+    from bed.common.registry import ModelRegistry
+    from bed.data_prep.build_hoop_features import _resolve_rim_class_ids
+    from bed.detection.yolo_backend import TiledYoloDetector
+
+    entry = ModelRegistry().get("detection", "rim_detector")
+    detector = TiledYoloDetector(weights=str(entry.path), tiled=False)
+    rim_classes = _resolve_rim_class_ids(detector)
+
+    found: Dict[int, Sequence[float]] = {}
+    for i, frame in enumerate(ctx.frames):
+        if i % stride:
+            continue
+        hits = [d for d in detector.detect(frame, frame_idx=i) if d.cls in rim_classes]
+        if hits:
+            best = max(hits, key=lambda d: d.conf)
+            found[i] = [best.center[0], best.center[1]]
+    path.write_text(json.dumps(found))
+    return found
+
+
+def rim_track(ctx: VideoContext, stride: int = DEFAULT_RIM_STRIDE, refresh: bool = False):
+    """Cleaned per-frame rim track, ready for cropping."""
+    from bed.shot_classification.outcome import rim_track_from_sparse
+
+    return rim_track_from_sparse(rim_positions(ctx, stride=stride, refresh=refresh),
+                                 len(ctx.frames))
+
+
+def scene_cuts(ctx: VideoContext, refresh: bool = False) -> List[int]:
+    """Frame indices where a new camera shot begins.
+
+    Uses the histogram+SSIM fusion in `bed.common.scene_cuts`. A histogram alone fires on
+    camera flashes, which correlate with releases because photographers shoot when a
+    player does -- that produced a confident, entirely wrong finding once already.
+    """
+    from bed.common.scene_cuts import detect_scene_cuts
+
+    path = ctx.cache / "scene_cuts.json"
+    if path.exists() and not refresh:
+        return sorted(json.loads(path.read_text()))
+
+    cuts = detect_scene_cuts(ctx.video, start_frame=ctx.start, max_frames=len(ctx.frames))
+    path.write_text(json.dumps(cuts))
+    return sorted(cuts)

@@ -784,6 +784,65 @@ Caveats: 8 of the 25 random clips were in the release model's training set, so t
 mildly optimistic; and false-positive counts in that table are high (5-14) because every
 extra detection anywhere in a clip counts, including on the 5 clips with no release at all.
 
+## The pipeline: `bed analyze`
+
+**One command runs everything**: ball detection -> ball tracking -> rim detection -> scene
+cuts -> shot release detection + timing -> made/missed + timing, with an optional rendered
+video.
+
+    PYTORCH_ENABLE_MPS_FALLBACK=1 python3 -m bed.cli.__main__ analyze \
+        --video videos/finals2025.mp4 --end 2013 \
+        --output outputs/analysis.json --render outputs/analysis.mp4
+
+`src/bed/pipeline/` holds it: `stages.py` (cached per-video artefacts), `events.py`
+(releases and outcomes), `render.py`. Before this, that package was an empty
+`__init__.py` and every orchestration path lived in `scripts/` -- two of which hardcoded
+one video's cache directory and could not run on anything else.
+
+**Stage caching** is keyed `<video stem>_<start>-<end>_c<conf>` under `outputs/cache/`,
+the convention `scripts/locate_shots.py` established, so existing caches are picked up
+rather than recomputed. Re-running with different event thresholds costs only the model
+passes. `--refresh` recomputes.
+
+`scripts/release_detect.py` and `scripts/shot_outcomes.py` are now thin wrappers over
+`bed.pipeline.events` -- the first adds scoring against the hand labels, the second adds
+diagnostic columns. They call the same code the pipeline does and cannot drift from it.
+`scripts/locate_shots.py` still holds the older kinematic detector (rim arrival +
+backtrack) and is NOT wired into `bed analyze`; run it directly if you want that route.
+
+**Defaults are now the measured ones.** Three were stale and pointed at the losing option:
+`bed track --fill` defaulted to `interp` (0.919) instead of `samurai` (0.951);
+`bed classify-shots --backend` defaulted to `resnet_lstm` (0.8917) instead of the
+production `slowfast` (0.9265); and its `--window-sec` was 6.0 where the trained and
+measured value is 5.0. The release model is now in `configs/models_registry.yaml` as
+`shot_detection.release_slowfast.v1` and lives in `models/`, not in gitignored `outputs/`.
+
+### A latent bug the second-video test caught: stride truncation
+
+`stride = int(stride_sec * fps)` truncates. A container reporting **29.993** fps instead of
+30.0 turns `int(0.1 * 29.993)` into **2**, not 3 -- silently scanning 50% denser than
+requested and putting the window grid on entirely different frames. Two files holding
+*bit-identical* footage disagreed by 2-3 frames on every release for this reason alone; on
+the windows they shared, the curve was identical to 4 decimal places. Now `round()`.
+
+**Fixing it removed the false positive and cost 0.5 frames of timing**, on finals2025:
+
+| | detections | recall | false positives | mean timing error |
+|---|---|---|---|---|
+| before (stride 2, wrong) | 8 | 7/7 | 1 (frame 1284) | 2.4 frames |
+| **after (stride 3, correct)** | **7** | **7/7** | **0** | **2.9 frames** |
+
+**The mechanism matters more than the numbers: `min_consecutive` counts WINDOWS, not
+seconds**, so its strictness scales with the stride. At the buggy stride, 5 windows meant
+0.33 s of sustained response; at the correct one it means 0.5 s. The drive-that-never-
+becomes-a-shot produces only 2 consecutive windows at 0.1 s stride and is now filtered by
+construction. If you ever change `--stride-sec`, `--min-consecutive` changes meaning with
+it -- that coupling is a trap and expressing the threshold in seconds would be the real
+fix.
+
+Do not read "the false positive is solved" into this. It is one video, and the filter that
+removes it is a duration threshold that a longer drive would still pass.
+
 ## End to end on a real game: release detection -> made/missed
 
 `scripts/shot_outcomes.py` + `outputs/shot_outcomes.mp4`. Joins the two halves that were
@@ -794,16 +853,15 @@ release, rim-centered for the outcome.
 
 On `videos/finals2025.mp4`, all 8 detections of the shipped release detector:
 
-| release | near a hand label | call | p(made) | flight | edge |
+| release | vs hand label | call | p(made) | flight | edge |
 |---|---|---|---|---|---|
-| 64 | 6 frames | MADE | 0.79 | 1.20 s | 0.42 |
-| 453 | 5 | MADE | 0.81 | 1.20 s | 0.56 |
-| 809 | 3 | MADE | 0.90 | 1.60 s | 0.56 |
-| 1123 | 0 | MADE | 0.75 | 1.33 s | 0.35 |
-| **1284** | **none (false positive)** | MISSED | 0.08 | **0.67 s** | **0.10** |
-| 1456 | 2 | MADE | 0.89 | 1.60 s | 0.64 |
-| 1690 | 1 | MISSED | 0.08 | 1.60 s | 0.29 |
-| 1868 | 0 | MADE | 0.91 | 1.47 s | 0.75 |
+| 64 | -6 frames | MADE | 0.79 | 1.20 s | 0.42 |
+| 455 | -3 | MADE | 0.85 | 1.20 s | 0.56 |
+| 812 | +6 | MADE | 0.76 | 1.47 s | 0.56 |
+| 1122 | -1 | MADE | 0.72 | 1.60 s | 0.31 |
+| 1455 | +1 | MADE | 0.90 | 1.60 s | 0.66 |
+| 1693 | +2 | MISSED | 0.12 | 1.47 s | 0.28 |
+| 1867 | -1 | MADE | 0.93 | 1.60 s | 0.77 |
 
 **The outcome model looks like a shot verifier, which is a use it was not built for.** The
 one false positive -- the drive that never becomes a shot, the failure no threshold or

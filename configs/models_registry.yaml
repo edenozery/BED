@@ -283,3 +283,50 @@ calibration:
         peaks), and a hardcoded slice in its skip connections constrains input size
         (960x540 verified working; 480x270/480x288/640x352 all fail).
         model_test.pth is the same size and is the other released checkpoint.
+
+# Shot RELEASE detection: when the shooter lets go of the ball, on continuous footage.
+# Distinct from shot_classification, which answers "is there a shot in this 5s window"
+# and saturates on continuous video (fires on 93% of frames). This model uses a 1.5s
+# window trained with the release at its centre, which is what makes timing possible.
+shot_detection:
+  release_slowfast:
+    latest: v1
+    v1:
+      path: models/shot_detection/release_slowfast/v1/best_model.pt
+      arch: slowfast_r50
+      task: shot_release
+      input: ball-centered 560px crops -> 112, 1.5s window, 32 frames
+      metrics:
+        test_roc_auc: 0.9577
+        test_roc_auc_sd: 0.0054
+        seeds: 3
+        checkpoint_best_val_acc: 0.9897
+        release_within_5_frames_random: 0.52
+        release_within_5_frames_random_halfmax: 0.76
+      status: production
+      notes: >
+        Detects AND times shot releases on continuous broadcast footage; run via
+        `bed analyze` or scripts/release_detect.py. Trained on 428 shot / 428 no_shot
+        1.5s clips built by scripts/build_release_clips.py, with the release at the
+        window centre and no_shot ID-matched to the shot clips (random sampling gave an
+        ID-threshold oracle of 0.749 vs 0.500 majority -- the same confound documented
+        for the made/missed dataset; matching brings it to 0.549).
+
+        DETECTION is excellent and is not the bottleneck: on 25 randomly chosen
+        hand-labelled clips the model fires at P>=0.7 near 25 of 25 releases, missing
+        none. TIMING depends entirely on the placement rule applied to its output curve
+        -- see CLAUDE.md "Release timing measured on 50 hand-labelled clips". The
+        shipped default is `middle` (0.52 within +/-5 frames) by the owner's explicit
+        choice after visual inspection; `halfmax` scores 0.76 and is available via
+        --placement. Do not change that default without asking.
+
+        Consumes ball-centered crops, so it depends on the ball track. Needs
+        PYTORCH_ENABLE_MPS_FALLBACK=1 on Apple Silicon.
+
+        Two rules carry the result and both are structural rather than fitted: windows
+        must lie entirely inside one scene-cut segment (a window straddling a cut shows
+        two unrelated scenes), and runs must be STRICTLY consecutive above threshold
+        (bridging sub-threshold dips chained isolated spikes into fake runs and was the
+        source of every false positive). One failure mode survives: a drive that never
+        becomes a shot. See the end-to-end section in CLAUDE.md -- the made/missed
+        model's edge strength appears to separate it, but that is n=1.

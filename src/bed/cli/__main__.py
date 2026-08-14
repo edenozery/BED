@@ -41,15 +41,22 @@ def track(
     detections: Path = typer.Option(..., exists=True, help="Input detections JSONL (or legacy text log)"),
     output: Path = typer.Option(..., help="Output resolved-track JSONL path"),
     strategy: str = typer.Option("raw", help="raw | bytetrack | offline_dp | windowed_dp"),
-    fill: str = typer.Option("interp", help="Gap filling: samurai | interp | none (samurai needs --video)"),
+    fill: str = typer.Option("samurai", help="Gap filling: samurai | interp | none (samurai needs --video; "
+                                             "falls back to interp when --video is absent)"),
     max_gap: int = typer.Option(25, help="Longest run of missing frames to fill"),
     video: Optional[Path] = typer.Option(None, help="Source video, required for --fill samurai"),
 ) -> None:
     """Resolve a single ball trajectory per frame from candidate detections.
 
-    Defaults come from measurement against hand-labeled ground truth: `raw` (no
-    frame-to-frame association) beat all three association strategies. See
-    bed.tracking.pipeline.
+    Defaults come from measurement against hand-labeled ground truth
+    (data/ground_truth/finals2025.jsonl, scripts/eval_ball_tracking.py): `raw` (no
+    frame-to-frame association at all) beat all three association strategies, and
+    SAMURAI gap-bridging beat interpolation, 0.951 vs 0.919 accuracy. These match
+    bed.tracking.pipeline's own defaults -- keep the two in sync.
+
+    Known defect, unfixed: every fill mode invents a ball in all 23 genuinely-absent
+    frames (false-positive rate 1.000). Gap-filling improves WHERE the ball is placed,
+    never WHETHER one should be.
     """
     raw = load_detections(detections)
     if not raw:
@@ -75,15 +82,25 @@ def track(
 def classify_shots(
     video: Path = typer.Option(..., exists=True, help="Input video path"),
     output: Path = typer.Option(..., help="Output shot-windows JSON path"),
-    backend: str = typer.Option("resnet_lstm", help="Shot classifier backend (see shot_classification.registry)"),
+    backend: str = typer.Option("slowfast", help="Shot classifier backend (see shot_classification.registry)"),
     tracking_strategy: str = typer.Option("raw", help="raw | bytetrack | offline_dp | windowed_dp"),
     fill: str = typer.Option("samurai", help="Gap filling: samurai | interp | none"),
-    window_sec: float = typer.Option(6.0, help="Sliding window size in seconds"),
+    window_sec: float = typer.Option(5.0, help="Sliding window size in seconds"),
     stride_sec: float = typer.Option(2.0, help="Sliding window stride in seconds"),
     threshold: float = typer.Option(0.5, help="Shot-probability threshold"),
     max_frames: Optional[int] = typer.Option(None, help="Limit frames processed (for quick testing)"),
 ) -> None:
     """Detect the ball, track it, and classify sliding windows as shot / no-shot.
+
+    Defaults are the measured ones: `slowfast` is the production backend (0.9265 vs
+    resnet_lstm's 0.8917, paired 3/3 seeds) and 5.0 s is the trained window length --
+    shortening it collapses shot recall (0.950 at 5.0 s, 0.683 at 3.5 s, 0.063 at 1.5 s)
+    and AUC falls with it, so it is lost discrimination rather than a tunable tradeoff.
+    slowfast needs PYTORCH_ENABLE_MPS_FALLBACK=1 on Apple Silicon.
+
+    **This answers "is there a shot in this window", not "when".** On continuous footage
+    it fires on ~93% of frames and is nearly useless as a gate; use `bed analyze`, which
+    detects shots with the 1.5 s release model instead.
 
     Note: frames where the tracker only interpolated a position (no real detection)
     fall back to a zero embedding rather than a re-computed one, since frames aren't
@@ -475,6 +492,104 @@ def calibrate(
         overlay.parent.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(str(overlay), vis)
         typer.echo(f"overlay -> {overlay}")
+
+
+@app.command("analyze")
+def analyze(
+    video: Path = typer.Option(..., exists=True, help="Input video path"),
+    output: Path = typer.Option(Path("outputs/analysis.json"), help="Output JSON path"),
+    render: Optional[Path] = typer.Option(None, help="Also render an annotated video here"),
+    start: int = typer.Option(0, help="First frame to analyze"),
+    end: Optional[int] = typer.Option(None, help="Stop before this frame (all frames if unset)"),
+    detector: str = typer.Option("release", help="Shot detector: release | kinematic"),
+    placement: str = typer.Option("middle", help="Release placement within a run: middle | "
+                                                 "halfmax | centroid | edge | start | peak. "
+                                                 "'middle' ships by choice; 'halfmax' is more "
+                                                 "accurate (0.76 vs 0.52 within +/-5 frames)."),
+    threshold: float = typer.Option(0.5, help="P(release) threshold"),
+    min_consecutive: int = typer.Option(5, help="Windows that must be consecutively above threshold"),
+    conf: float = typer.Option(0.1, help="Ball detector confidence"),
+    no_outcome: bool = typer.Option(False, "--no-outcome", help="Skip made/missed classification"),
+    refresh: bool = typer.Option(False, help="Recompute cached stages instead of reusing them"),
+    cache_dir: Path = typer.Option(Path("outputs/cache"), help="Where per-video stage caches live"),
+) -> None:
+    """Detect ball, rim and scene cuts, then find every shot and call it made or missed.
+
+    The whole pipeline in one command. Intermediate stages are cached under
+    `--cache-dir` keyed by video and frame range, so re-running with different event
+    thresholds costs only the model passes, not detection.
+
+    Needs PYTORCH_ENABLE_MPS_FALLBACK=1 on Apple Silicon (SlowFast's 3D max-pool has no
+    MPS kernel).
+
+    `--detector kinematic` selects the older route that finds shots from ball kinematics
+    plus rim arrivals instead of the release model. It is less accurate at timing but has
+    no dependency on the release checkpoint; see scripts/locate_shots.py.
+    """
+    from bed.pipeline import events as ev
+    from bed.pipeline import stages
+
+    if detector != "release":
+        raise typer.BadParameter(
+            "Only --detector release is wired into `bed analyze`. The kinematic route "
+            "still lives in scripts/locate_shots.py; run it directly.")
+
+    typer.echo(f"loading {video} ...")
+    ctx = stages.load_frames(video, start=start, end=end, cache_root=cache_dir, conf=conf)
+    typer.echo(f"  {len(ctx)} frames @ {ctx.fps:.2f} fps   cache {ctx.cache}")
+
+    typer.echo("ball detection + tracking ...")
+    track = stages.ball_by_frame(ctx, conf=conf, refresh=refresh)
+    resolved = sum(1 for d in track if d is not None)
+    typer.echo(f"  ball resolved in {resolved}/{len(ctx)} frames ({resolved / max(1, len(ctx)):.0%})")
+
+    cuts = stages.scene_cuts(ctx, refresh=refresh)
+    typer.echo(f"scene cuts: {cuts}")
+
+    typer.echo("scanning for releases ...")
+    releases, plan, probs = ev.detect_releases(
+        ctx, threshold=threshold, min_consecutive=min_consecutive, placement=placement,
+        refresh=refresh,
+        progress=lambda n, total: typer.echo(f"  {n}/{total}") if n % 160 == 0 else None)
+    typer.echo(f"  {len(releases)} releases: {[r.frame for r in releases]}")
+
+    shot_events = [ev.ShotEvent(release=r) for r in releases]
+    if not no_outcome and releases:
+        typer.echo("classifying made / missed ...")
+
+        def report(n, total, event):
+            outcome = event.outcome
+            if outcome is None:
+                typer.echo(f"  {event.release.frame:>6}  too close to the end of the video")
+                return
+            flight = outcome.resolution_time - event.release.time
+            typer.echo(f"  {event.release.frame:>6}  {'MADE' if outcome.made else 'MISSED':<7}"
+                       f"p={outcome.probability:.3f}  resolved {outcome.resolution_time:.2f}s"
+                       f"  flight {flight:.2f}s  edge {outcome.edge_strength:.2f}"
+                       + ("" if outcome.timing_reliable else "  [timing contaminated]"))
+
+        shot_events = ev.classify_outcomes(ctx, releases, refresh=refresh, progress=report)
+        made = sum(1 for e in shot_events if e.outcome is not None and e.outcome.made)
+        scored = sum(1 for e in shot_events if e.outcome is not None)
+        typer.echo(f"  {made} made / {scored - made} missed over {scored} shots")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps({
+        "video": str(video), "frames": len(ctx), "fps": ctx.fps,
+        "start": start, "end": end, "detector": detector, "placement": placement,
+        "threshold": threshold, "min_consecutive": min_consecutive,
+        "scene_cuts": cuts,
+        "curve": [{"frame": int(c), "prob": round(float(p), 4)}
+                  for (c, _a), p in zip(plan, probs)],
+        "shots": [e.to_dict() for e in shot_events],
+    }, indent=1))
+    typer.echo(f"wrote {output}")
+
+    if render:
+        from bed.pipeline.render import render_analysis
+
+        render_analysis(render, ctx, track, shot_events, cuts, plan, probs, threshold)
+        typer.echo(f"wrote {render}")
 
 
 if __name__ == "__main__":
